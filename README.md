@@ -19,6 +19,9 @@ Settings, pinned folders and recents are stored in `%APPDATA%\ExplorerLite\setti
 
 ## Features
 
+- Two views: details, and a grid with Windows thumbnails (photos, videos, PDFs; icons for the rest). Ctrl + mouse wheel or View → Picture size changes the grid size; View → Sort by works in both
+- Preview pane (Alt+P): the picture, the start of text files, or folder details for the selected item
+- Quick look (Space): a large preview over the window; arrow keys move through the folder, Space or Esc closes it
 - Real Windows shell icons (per file type; programs, shortcuts, drives and special folders get their own), loaded in the background
 - Tabs (middle-click a folder to open it in a new tab)
 - Sidebar: Home, Recent (optional), Pinned, standard folders, drives
@@ -74,6 +77,9 @@ reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}" 
 | Ctrl+Z | Undo the last file operation |
 | Ctrl+Y / Ctrl+Shift+Z | Redo |
 | Alt+Enter | Properties |
+| Ctrl+Shift+1 / Ctrl+Shift+2 | Details / grid view |
+| Alt+P | Preview pane |
+| Space | Quick look |
 
 ## Known limitations (v1)
 

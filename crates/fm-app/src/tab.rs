@@ -70,6 +70,8 @@ pub struct Tab {
     pub scroll_to: Option<PathBuf>,
     pub scroll_offset: f32,
     pub view_height: f32,
+    /// Items per row in the current view (1 in details; more in the grid).
+    pub per_row: usize,
 }
 
 impl Tab {
@@ -95,6 +97,7 @@ impl Tab {
             scroll_to: None,
             scroll_offset: 0.0,
             view_height: 0.0,
+            per_row: 1,
         };
         t.load(settings, false);
         t
@@ -294,6 +297,14 @@ impl Tab {
             self.sort = key;
             self.ascending = true;
         }
+        sort_entries(&mut self.entries, self.sort, self.ascending);
+        self.anchor = None;
+    }
+
+    /// Sort by `key` in the given direction (from the View menu).
+    pub fn sort_exact(&mut self, key: SortKey, ascending: bool) {
+        self.sort = key;
+        self.ascending = ascending;
         sort_entries(&mut self.entries, self.sort, self.ascending);
         self.anchor = None;
     }

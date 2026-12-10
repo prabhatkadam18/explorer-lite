@@ -9,6 +9,7 @@ mod icons;
 mod props_view;
 mod style;
 mod tab;
+mod thumbs;
 mod undo;
 mod widgets;
 

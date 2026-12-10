@@ -16,7 +16,24 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     pub recents: Vec<PathBuf>,
     pub recent_limit: usize,
+    pub view: ViewMode,
+    /// Picture size in the grid view, in points (48 to 256).
+    pub grid_size: f32,
+    pub preview_pane: bool,
+    /// Preview pane width, in points.
+    pub preview_width: f32,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    #[default]
+    Details,
+    Grid,
+}
+
+pub const GRID_MIN: f32 = 48.0;
+pub const GRID_MAX: f32 = 256.0;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -28,13 +45,20 @@ impl Default for Settings {
             pinned: Vec::new(),
             recents: Vec::new(),
             recent_limit: 30,
+            view: ViewMode::Details,
+            grid_size: 96.0,
+            preview_pane: false,
+            preview_width: 300.0,
         }
     }
 }
 
 impl Settings {
     pub fn file_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("ExplorerLite").join("settings.json"))
+        // Debug builds keep their own settings, so trying things out never
+        // changes the settings of the installed app.
+        let folder = if cfg!(debug_assertions) { "ExplorerLite-debug" } else { "ExplorerLite" };
+        dirs::config_dir().map(|d| d.join(folder).join("settings.json"))
     }
 
     /// Load settings; missing or unreadable files give the defaults.
@@ -97,6 +121,17 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_settings_files_still_load() {
+        // A file written before views existed: the new fields get their defaults.
+        let s: Settings = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
+        assert!(s.show_hidden);
+        assert_eq!(s.view, ViewMode::Details);
+        assert_eq!(s.grid_size, 96.0);
+        let s: Settings = serde_json::from_str(r#"{"view": "grid"}"#).unwrap();
+        assert_eq!(s.view, ViewMode::Grid);
+    }
 
     #[test]
     fn pins_and_recents() {

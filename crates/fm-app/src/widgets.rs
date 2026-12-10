@@ -242,15 +242,29 @@ pub enum BarIcon {
     Redo,
     Properties,
     View,
+    DetailsView,
+    GridView,
+    PreviewPane,
 }
 
 /// A command-bar button with a line-drawn icon: 34x30, no frame until hovered.
 /// Drawn as vectors so every icon has the same weight and stays sharp at any scale.
 pub fn bar_button(ui: &mut Ui, icon: BarIcon, enabled: bool) -> Response {
+    bar_button_inner(ui, icon, enabled, false)
+}
+
+/// A command-bar button that stays highlighted while its option is on.
+pub fn bar_toggle(ui: &mut Ui, icon: BarIcon, on: bool) -> Response {
+    bar_button_inner(ui, icon, true, on)
+}
+
+fn bar_button_inner(ui: &mut Ui, icon: BarIcon, enabled: bool, on: bool) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 30.0), sense);
     let v = ui.visuals();
-    let bg = if enabled && resp.is_pointer_button_down_on() {
+    let bg = if on {
+        Some(v.selection.bg_fill)
+    } else if enabled && resp.is_pointer_button_down_on() {
         Some(v.widgets.active.weak_bg_fill)
     } else if enabled && resp.hovered() {
         Some(v.widgets.hovered.weak_bg_fill)
@@ -355,6 +369,24 @@ fn draw_bar_icon(p: &egui::Painter, c: Pos2, icon: BarIcon, s: Stroke, behind: C
             lid(-1.0);
             lid(1.0);
             p.circle_stroke(c, 2.3, s);
+        }
+        BarIcon::DetailsView => {
+            // Rows: a small square and a line each.
+            for y in [-5.0, 0.0, 5.0] {
+                p.rect_stroke(Rect::from_center_size(at(-5.0, y), vec2(2.6, 2.6)), 0.5, s, StrokeKind::Middle);
+                line(&[(-1.5, y), (7.0, y)]);
+            }
+        }
+        BarIcon::GridView => {
+            for (x, y) in [(-3.6, -3.6), (3.6, -3.6), (-3.6, 3.6), (3.6, 3.6)] {
+                p.rect_stroke(Rect::from_center_size(at(x, y), vec2(5.6, 5.6)), 1.2, s, StrokeKind::Middle);
+            }
+        }
+        BarIcon::PreviewPane => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(15.0, 12.0)), 2.0, s, StrokeKind::Middle);
+            line(&[(2.0, -6.0), (2.0, 6.0)]);
+            line(&[(3.8, -2.5), (5.6, -2.5)]);
+            line(&[(3.8, 0.5), (5.6, 0.5)]);
         }
     }
 }

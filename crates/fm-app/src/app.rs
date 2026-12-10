@@ -5,6 +5,10 @@ use crate::address_bar::{AddrOut, AddressBar};
 use crate::drag::{self, Drag};
 use crate::props_view::{PropsOut, PropsView};
 use crate::style;
+use crate::thumbs::ThumbCache;
+use fm_core::preview::{self, PreviewData};
+use fm_core::entry::Entry as FsEntry;
+use fm_core::settings::{ViewMode, GRID_MAX, GRID_MIN};
 use crate::undo::{now_unix, RedoEntry, UndoEntry, UndoStack};
 use crate::widgets::{self, BarIcon, NavIcon};
 use crate::tab::{Location, Tab};
@@ -65,8 +69,25 @@ struct Finished {
     at: f64,
 }
 
+enum PreviewState {
+    Loading(Receiver<PreviewData>),
+    Ready(PreviewData),
+}
+
+/// How items are placed in the list: one per row (details) or tiles (grid).
+struct ItemLayout {
+    grid: bool,
+    per_row: usize,
+    item_w: f32,
+    row_h: f32,
+    pad_x: f32,
+    /// Picture size in a tile.
+    side: f32,
+}
+
 /// Drag-box selection in the file list.
 struct Marquee {
+    /// Start, relative to the list's left edge.
     start_x: f32,
     /// Start height in list content (scroll-independent).
     start_y: f32,
@@ -76,17 +97,37 @@ struct Marquee {
 
 /// Rows (first, last) touched by a selection box between two heights in list
 /// content, for a list of `n` rows. None when the box is entirely outside the rows.
-fn rows_in_box(y0: f32, y1: f32, n: usize) -> Option<(usize, usize)> {
+fn rows_in_box(y0: f32, y1: f32, n: usize, row_h: f32) -> Option<(usize, usize)> {
     let (top, bottom) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
     if n == 0 || bottom < 0.0 {
         return None;
     }
-    let first = (top.max(0.0) / ROW_H).floor() as usize;
+    let first = (top.max(0.0) / row_h).floor() as usize;
     if first >= n {
         return None; // started and ended below the last row
     }
-    let last = ((bottom / ROW_H).floor() as usize).min(n - 1);
+    let last = ((bottom / row_h).floor() as usize).min(n - 1);
     Some((first, last))
+}
+
+/// Items (visible indexes) a selection box between two points in list content touches.
+fn items_in_box(lay: &ItemLayout, a: egui::Pos2, b: egui::Pos2, n: usize) -> Vec<usize> {
+    let rows = n.div_ceil(lay.per_row);
+    let Some((r0, r1)) = rows_in_box(a.y, b.y, rows, lay.row_h) else { return Vec::new() };
+    if !lay.grid {
+        return (r0..=r1).collect();
+    }
+    let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+    let col = |x: f32| ((x - lay.pad_x) / lay.item_w).floor();
+    if col(x0) >= lay.per_row as f32 || col(x1) < 0.0 {
+        return Vec::new(); // entirely beside the tiles
+    }
+    let c0 = col(x0).max(0.0) as usize;
+    let c1 = (col(x1).max(0.0) as usize).min(lay.per_row - 1);
+    (r0..=r1)
+        .flat_map(|r| (c0..=c1).map(move |c| r * lay.per_row + c))
+        .filter(|&vi| vi < n)
+        .collect()
 }
 
 /// "45% · 1.2 GB of 2.6 GB · 85 MB/s · about 20 s left · 120 of 900 files"
@@ -309,6 +350,11 @@ enum Action {
     RunSearch,
     SettingsChanged,
     SetDefault(bool),
+    SetView(ViewMode),
+    GridSize(f32),
+    TogglePreview,
+    QuickLook,
+    SortBy(SortKey, bool),
 }
 
 pub struct App {
@@ -327,6 +373,12 @@ pub struct App {
     ipc_rx: Option<Receiver<String>>,
     /// Registered as the default file manager (cached; the registry is not read every frame).
     is_default: bool,
+    thumbs: ThumbCache,
+    /// Text or folder details for the item shown in the preview pane / quick look.
+    preview: Option<(PathBuf, PreviewState)>,
+    quick_look: bool,
+    /// Settings changed by dragging (pane width): saved when the mouse is released.
+    settings_dirty: bool,
     status: String,
     confirm_delete: Option<Vec<PathBuf>>,
     /// The delete dialog is confirming an undo of a copy (on a network share).
@@ -378,6 +430,10 @@ impl App {
             tabs: Vec::new(),
             ipc_rx,
             is_default: fm_core::default_fm::is_registered(),
+            thumbs: ThumbCache::new(),
+            preview: None,
+            quick_look: false,
+            settings_dirty: false,
             settings,
             active: 0,
             clipboard: None,
@@ -544,6 +600,11 @@ impl App {
 
         let mut busy = self.running() > 0 || self.drives_rx.is_some();
         busy |= self.icons.poll(ctx);
+        busy |= self.thumbs.poll(ctx);
+        if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings_dirty = false;
+            self.save_settings();
+        }
         for t in &mut self.tabs {
             t.poll();
             busy |= t.is_busy();
@@ -713,6 +774,8 @@ impl App {
             }
             Action::Refresh => {
                 self.icons.refresh();
+                self.thumbs.clear();
+                self.preview = None;
                 let s = &self.settings;
                 self.tabs[active].load(s, true);
                 self.refresh_drives();
@@ -948,6 +1011,28 @@ impl App {
                     Err(e) => format!("Could not change the default file manager: {e}"),
                 };
             }
+            Action::SetView(v) => {
+                self.settings.view = v;
+                self.save_settings();
+                let t = &mut self.tabs[active];
+                if let Some(p) = t.selected_paths().into_iter().next() {
+                    t.scroll_to = Some(p);
+                }
+            }
+            Action::GridSize(s) => {
+                self.settings.grid_size = s.clamp(GRID_MIN, GRID_MAX).round();
+                self.settings_dirty = true;
+            }
+            Action::TogglePreview => {
+                self.settings.preview_pane = !self.settings.preview_pane;
+                self.save_settings();
+            }
+            Action::QuickLook => {
+                if self.tabs[active].selected.len() == 1 {
+                    self.quick_look = !self.quick_look;
+                }
+            }
+            Action::SortBy(key, ascending) => self.tabs[active].sort_exact(key, ascending),
             Action::SettingsChanged => {
                 self.save_settings();
                 style::apply(ctx, self.settings.dark_mode);
@@ -1143,6 +1228,15 @@ impl App {
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::N) {
                 actions.push(Action::NewFolder);
             }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Num1) {
+                actions.push(Action::SetView(ViewMode::Details));
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Num2) {
+                actions.push(Action::SetView(ViewMode::Grid));
+            }
+            if i.consume_key(Modifiers::ALT, Key::P) {
+                actions.push(Action::TogglePreview);
+            }
             if typing || renaming {
                 return;
             }
@@ -1164,6 +1258,9 @@ impl App {
             }
             if i.consume_key(Modifiers::NONE, Key::F2) {
                 actions.push(Action::StartRename);
+            }
+            if i.consume_key(Modifiers::NONE, Key::Space) {
+                actions.push(Action::QuickLook);
             }
             // egui turns Ctrl+C/X/V into clipboard events; some builds also send the key.
             // Take either, once.
@@ -1203,6 +1300,7 @@ impl App {
         if visible.is_empty() {
             return;
         }
+        let per_row = t.per_row.max(1);
         let (down, up, home, end, enter, all, shift) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowDown) || i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
@@ -1214,6 +1312,17 @@ impl App {
                 i.modifiers.shift,
             )
         });
+        // In the grid, left and right move by one tile, up and down by a row.
+        let (left, right) = if per_row > 1 {
+            ctx.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::ArrowLeft) || i.consume_key(Modifiers::SHIFT, Key::ArrowLeft),
+                    i.consume_key(Modifiers::NONE, Key::ArrowRight) || i.consume_key(Modifiers::SHIFT, Key::ArrowRight),
+                )
+            })
+        } else {
+            (false, false)
+        };
         if all {
             t.selected = visible.iter().map(|&i| t.entries[i].path.clone()).collect();
         }
@@ -1229,9 +1338,14 @@ impl App {
             .anchor
             .filter(|&a| a < visible.len() && t.selected.contains(&t.entries[visible[a]].path))
             .or_else(|| visible.iter().position(|&i| t.selected.contains(&t.entries[i].path)));
+        let last = visible.len() - 1;
         let target = if down {
-            Some(current.map_or(0, |c| (c + 1).min(visible.len() - 1)))
+            Some(current.map_or(0, |c| (c + per_row).min(last)))
         } else if up {
+            Some(current.map_or(0, |c| c.saturating_sub(per_row)))
+        } else if right {
+            Some(current.map_or(0, |c| (c + 1).min(last)))
+        } else if left {
             Some(current.map_or(0, |c| c.saturating_sub(1)))
         } else if home {
             Some(0)
@@ -1488,8 +1602,44 @@ impl App {
                 actions.push(Action::PropertiesOfSelection);
             }
             ui.separator();
+            let grid = self.settings.view == ViewMode::Grid;
+            if widgets::bar_toggle(ui, BarIcon::DetailsView, !grid).on_hover_text("Details (Ctrl+Shift+1)").clicked() {
+                actions.push(Action::SetView(ViewMode::Details));
+            }
+            if widgets::bar_toggle(ui, BarIcon::GridView, grid).on_hover_text("Grid with pictures (Ctrl+Shift+2)\nCtrl + mouse wheel changes the size").clicked() {
+                actions.push(Action::SetView(ViewMode::Grid));
+            }
+            if widgets::bar_toggle(ui, BarIcon::PreviewPane, self.settings.preview_pane).on_hover_text("Preview pane (Alt+P)\nSpace: quick look").clicked() {
+                actions.push(Action::TogglePreview);
+            }
+            ui.separator();
+            let t = &self.tabs[self.active];
+            let (sort, ascending) = (t.sort, t.ascending);
             let view_resp = widgets::bar_button(ui, BarIcon::View, true);
             egui::Popup::menu(&view_resp).show(|ui| {
+                ui.label(egui::RichText::new("Sort by").small().weak());
+                for (key, label) in [
+                    (SortKey::Name, "Name"),
+                    (SortKey::Modified, "Date modified"),
+                    (SortKey::Type, "Type"),
+                    (SortKey::Size, "Size"),
+                ] {
+                    if ui.radio(sort == key, label).clicked() {
+                        actions.push(Action::SortBy(key, ascending));
+                    }
+                }
+                let mut desc = !ascending;
+                if ui.checkbox(&mut desc, "Descending").changed() {
+                    actions.push(Action::SortBy(sort, !desc));
+                }
+                if grid {
+                    ui.separator();
+                    let mut size = self.settings.grid_size;
+                    if ui.add(egui::Slider::new(&mut size, GRID_MIN..=GRID_MAX).text("Picture size")).changed() {
+                        actions.push(Action::GridSize(size));
+                    }
+                }
+                ui.separator();
                 changed |= ui.checkbox(&mut self.settings.show_extensions, "File name extensions").changed();
                 changed |= ui.checkbox(&mut self.settings.show_hidden, "Hidden items").changed();
                 changed |= ui.checkbox(&mut self.settings.show_recents, "Show Recent").changed();
@@ -1768,10 +1918,12 @@ impl App {
             Some(c) if c.cut => c.paths.clone(),
             _ => Vec::new(),
         };
+        let thumbs = &mut self.thumbs;
         let t = &mut self.tabs[self.active];
         let visible = t.visible(settings.show_hidden);
         let virtual_loc = matches!(t.loc, Location::Home | Location::ThisPc | Location::Recent);
         let in_dir = t.loc.dir().is_some();
+        let ppp = ui.ctx().pixels_per_point();
 
         if let Some(err) = &t.error {
             ui.add_space(12.0);
@@ -1794,9 +1946,26 @@ impl App {
         };
         let name_w = w - date_w - type_w - size_w;
         let cols = Columns { name_w, date_w, type_w, size_w };
+        let grid = settings.view == ViewMode::Grid;
+        let lay = if grid {
+            let side = settings.grid_size.clamp(GRID_MIN, GRID_MAX);
+            let item_w = side + 28.0;
+            ItemLayout {
+                grid: true,
+                per_row: ((w - 12.0) / item_w).floor().max(1.0) as usize,
+                item_w,
+                row_h: side + 54.0,
+                pad_x: 6.0,
+                side,
+            }
+        } else {
+            ItemLayout { grid: false, per_row: 1, item_w: w, row_h: ROW_H, pad_x: 0.0, side: 0.0 }
+        };
+        t.per_row = lay.per_row;
+        let rows = visible.len().div_ceil(lay.per_row);
 
-        // Header.
-        let (hdr, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+        // Header (details only; the grid sorts from the View menu).
+        let (hdr, _) = ui.allocate_exact_size(vec2(w, if grid { 4.0 } else { 24.0 }), Sense::hover());
         let headers = [
             (SortKey::Name, "Name", hdr.left(), name_w),
             (SortKey::Modified, "Date modified", hdr.left() + name_w, date_w),
@@ -1805,7 +1974,7 @@ impl App {
         ];
         let sortable = !matches!(t.loc, Location::Home | Location::Recent);
         for (key, label, x, cw) in headers {
-            if cw <= 0.0 {
+            if cw <= 0.0 || grid {
                 continue;
             }
             let r = Rect::from_min_size(pos2(x, hdr.top()), vec2(cw, hdr.height()));
@@ -1825,11 +1994,9 @@ impl App {
                 actions.push(Action::SetSort(key));
             }
         }
-        ui.painter().hline(
-            hdr.x_range(),
-            hdr.bottom(),
-            ui.visuals().widgets.noninteractive.bg_stroke,
-        );
+        if !grid {
+            ui.painter().hline(hdr.x_range(), hdr.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
+        }
 
         if visible.is_empty() {
             ui.add_space(20.0);
@@ -1895,14 +2062,17 @@ impl App {
         let target_row = t
             .scroll_to
             .take()
-            .and_then(|p| visible.iter().position(|&i| t.entries[i].path == p));
+            .and_then(|p| visible.iter().position(|&i| t.entries[i].path == p))
+            .map(|vi| vi / lay.per_row);
         if let Some(row) = target_row {
-            let y = row as f32 * ROW_H;
+            let y = row as f32 * lay.row_h;
             let mut off = t.scroll_offset;
             if y < off {
                 off = y;
-            } else if y + ROW_H > off + t.view_height {
-                off = y + ROW_H - t.view_height;
+            } else if y + lay.row_h > off + list_rect.height() {
+                // This frame's height: the one saved from the last frame is 0 the
+                // first time, which would scroll the row out of view instead.
+                off = y + lay.row_h - list_rect.height();
             }
             scroll = scroll.vertical_scroll_offset(off.max(0.0));
         }
@@ -1915,7 +2085,7 @@ impl App {
             match pos {
                 Some(pos) if down && !esc => {
                     let mut off = t.scroll_offset;
-                    let max_off = (visible.len() as f32 * ROW_H - t.view_height).max(0.0);
+                    let max_off = (rows as f32 * lay.row_h - t.view_height).max(0.0);
                     if pos.y < list_rect.top() {
                         off -= ((list_rect.top() - pos.y) * 0.5).clamp(4.0, 40.0);
                     } else if pos.y > list_rect.bottom() {
@@ -1927,21 +2097,28 @@ impl App {
                     }
                     let y_in_view = pos.y.clamp(list_rect.top(), list_rect.bottom());
                     let cur_y = y_in_view - list_rect.top() + off;
+                    let cur_x = (pos.x - list_rect.left()).clamp(0.0, list_rect.width());
                     let mut sel = m.base.clone();
-                    if let Some((first, last)) = rows_in_box(m.start_y, cur_y, visible.len()) {
-                        for &idx in &visible[first..=last] {
-                            sel.insert(t.entries[idx].path.clone());
-                        }
+                    for vi in items_in_box(&lay, pos2(m.start_x, m.start_y), pos2(cur_x, cur_y), visible.len()) {
+                        sel.insert(t.entries[visible[vi]].path.clone());
                     }
                     t.selected = sel;
                     t.anchor = None;
                     marquee_rect = Some(Rect::from_two_pos(
-                        pos2(m.start_x, list_rect.top() + m.start_y - off),
+                        pos2(list_rect.left() + m.start_x, list_rect.top() + m.start_y - off),
                         pos2(pos.x.clamp(list_rect.left(), list_rect.right()), y_in_view),
                     ));
                     ui.ctx().request_repaint();
                 }
                 _ => *marquee = None,
+            }
+        }
+
+        // Ctrl + mouse wheel changes the picture size in the grid.
+        if grid && ui.rect_contains_pointer(list_rect) {
+            let zoom = ui.input(|i| i.zoom_delta());
+            if zoom != 1.0 {
+                actions.push(Action::GridSize(settings.grid_size * zoom));
             }
         }
 
@@ -1953,10 +2130,24 @@ impl App {
         // ui, so it has to be zero here too, or the list gets taller than its
         // rows (4 px per row of blank space at the bottom).
         ui.spacing_mut().item_spacing.y = 0.0;
-        let out = scroll.show_rows(ui, ROW_H, visible.len(), |ui, range| {
-            for vi in range {
+        let out = scroll.show_rows(ui, lay.row_h, rows, |ui, range| {
+            for row in range {
+            let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), lay.row_h), Sense::hover());
+            for col in 0..lay.per_row {
+                let vi = row * lay.per_row + col;
+                if vi >= visible.len() {
+                    break;
+                }
                 let e = &entries[visible[vi]];
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+                let rect = if lay.grid {
+                    Rect::from_min_size(
+                        pos2(row_rect.left() + lay.pad_x + col as f32 * lay.item_w, row_rect.top() + 2.0),
+                        vec2(lay.item_w - 4.0, lay.row_h - 4.0),
+                    )
+                } else {
+                    row_rect
+                };
+                let resp = ui.interact(rect, ui.make_persistent_id(("item", &e.path)), Sense::click_and_drag());
                 let is_sel = selected.contains(&e.path);
 
                 // A drag that starts on an item's icon or name (or anywhere on a
@@ -1964,7 +2155,7 @@ impl App {
                 // a row draws a selection box. Left button only: a right-click
                 // that moves a little must not move files.
                 let drag_started = resp.drag_started_by(egui::PointerButton::Primary) && renaming.is_none();
-                let on_name = drag_started && {
+                let on_name = drag_started && (lay.grid || {
                     let text_w = ui
                         .painter()
                         .layout_no_wrap(e.display(show_ext).to_string(), FontId::proportional(14.0), Color32::WHITE)
@@ -1972,7 +2163,7 @@ impl App {
                         .x;
                     let name_right = rect.left() + (30.0 + text_w + 8.0).min(cols.name_w);
                     press_x.is_some_and(|x| x <= name_right)
-                };
+                });
                 if drag_started && !(is_sel || on_name) {
                     start_marquee = true;
                 }
@@ -2020,15 +2211,25 @@ impl App {
                 if e.is_dir {
                     drag::target(drag, ui, rect, &e.path, &e.name);
                 }
-                paint_row(ui, rect, e, icon, &cols, is_sel || selected.contains(&e.path), resp.hovered(), is_cut, settings.show_extensions);
+                let sel_now = is_sel || selected.contains(&e.path);
+                if lay.grid {
+                    let thumb = thumbs.get(&e.path, lay.side * ppp, e.modified);
+                    paint_tile(ui, rect, e, thumb, icon, sel_now, resp.hovered(), is_cut, show_ext, lay.side);
+                } else {
+                    paint_row(ui, rect, e, icon, &cols, sel_now, resp.hovered(), is_cut, show_ext);
+                }
 
                 // Inline rename.
                 if let Some((rp, buf, needs_focus)) = renaming.as_mut() {
                     if rp == &e.path {
-                        let r = Rect::from_min_max(
-                            pos2(rect.left() + 28.0, rect.top() + 1.0),
-                            pos2(rect.left() + cols.name_w - 8.0, rect.bottom() - 1.0),
-                        );
+                        let r = if lay.grid {
+                            Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + lay.side + 10.0), vec2(rect.width() - 4.0, 24.0))
+                        } else {
+                            Rect::from_min_max(
+                                pos2(rect.left() + 28.0, rect.top() + 1.0),
+                                pos2(rect.left() + cols.name_w - 8.0, rect.bottom() - 1.0),
+                            )
+                        };
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
                         let te = child.add(TextEdit::singleline(buf).desired_width(r.width()));
                         if *needs_focus {
@@ -2118,6 +2319,7 @@ impl App {
                     }
                 });
             }
+            }
         });
         if let Some(r) = marquee_rect {
             let p = ui.painter_at(list_rect);
@@ -2132,7 +2334,7 @@ impl App {
                     t.selected.clear();
                 }
                 *marquee = Some(Marquee {
-                    start_x: o.x.clamp(list_rect.left(), list_rect.right()),
+                    start_x: (o.x - list_rect.left()).clamp(0.0, list_rect.width()),
                     start_y: o.y - list_rect.top() + out.state.clamped_offset().y,
                     base: if keep { t.selected.clone() } else { Default::default() },
                 });
@@ -2210,6 +2412,216 @@ impl App {
         }
     }
 
+    /// The one selected item, if exactly one is selected.
+    fn selected_entry(&self) -> Option<FsEntry> {
+        let t = &self.tabs[self.active];
+        if t.selected.len() != 1 {
+            return None;
+        }
+        t.entries.iter().find(|e| t.selected.contains(&e.path)).cloned()
+    }
+
+    /// Text / folder details for `path`, read in the background. None while loading.
+    fn preview_data(&mut self, ctx: &egui::Context, path: &Path) -> Option<PreviewData> {
+        if !matches!(&self.preview, Some((p, _)) if p == path) {
+            self.preview = Some((path.to_path_buf(), PreviewState::Loading(preview::load(path.to_path_buf()))));
+        }
+        let (_, state) = self.preview.as_mut()?;
+        if let PreviewState::Loading(rx) = state {
+            match rx.try_recv() {
+                Ok(d) => *state = PreviewState::Ready(d),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return None;
+                }
+                Err(_) => *state = PreviewState::Ready(PreviewData::Nothing),
+            }
+        }
+        match state {
+            PreviewState::Ready(d) => Some(d.clone()),
+            PreviewState::Loading(_) => None,
+        }
+    }
+
+    fn preview_pane(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        let t = &self.tabs[self.active];
+        let n = t.selected.len();
+        if n > 1 {
+            let bytes: u64 = t.entries.iter().filter(|e| t.selected.contains(&e.path) && !e.is_dir).map(|e| e.size).sum();
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(egui::RichText::new(format!("{n} items selected")).strong());
+                if bytes > 0 {
+                    ui.weak(human_size(bytes));
+                }
+            });
+            return;
+        }
+        match self.selected_entry() {
+            Some(e) => self.preview_item(ui, &e, false),
+            None => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.weak("Select a file to preview it here");
+                });
+            }
+        }
+    }
+
+    /// Picture (or icon), then text or details. `large`: quick look.
+    fn preview_item(&mut self, ui: &mut Ui, e: &FsEntry, large: bool) {
+        let ctx = ui.ctx().clone();
+        let data = self.preview_data(&ctx, &e.path);
+        let ppp = ctx.pixels_per_point();
+        let text_size = if large { 14.0 } else { 12.5 };
+
+        if let Some(PreviewData::Text { text, truncated }) = &data {
+            if !large {
+                ui.horizontal(|ui| {
+                    let icon = self.icons.for_item(&e.path, e.is_dir, e.is_drive);
+                    let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    icons::draw(ui.painter(), pos2(r.left(), r.center().y), icon, "📄", ui.visuals().text_color(), false);
+                    ui.add(egui::Label::new(egui::RichText::new(&e.name).strong()).truncate());
+                });
+                ui.weak(format!("{} · {}", e.type_label(), human_size(e.size)));
+                ui.separator();
+            }
+            egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("preview-text", large)).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(text.as_str()).monospace().size(text_size)).selectable(true).extend());
+                if *truncated {
+                    ui.add_space(6.0);
+                    ui.weak(format!("Showing the first {} KB.", preview::TEXT_LIMIT / 1024));
+                }
+            });
+            return;
+        }
+
+        // Picture: as wide as the space allows, square at most.
+        let avail = ui.available_size();
+        let side = if large { avail.x.min(avail.y - 20.0) } else { (avail.x - 12.0).min(avail.y * 0.55) }.max(64.0);
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+        let area = Rect::from_center_size(area.center(), vec2(side, side));
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        match self.thumbs.get(&e.path, side * ppp, e.modified) {
+            Some((tex, size)) => {
+                ui.painter().image(tex, crate::thumbs::fit(area, size), uv, Color32::WHITE);
+            }
+            None => {
+                let icon = self.icons.for_item(&e.path, e.is_dir, e.is_drive);
+                icons::draw(ui.painter(), area.center() - vec2(16.0, 0.0), icon, "📄", ui.visuals().text_color(), false);
+            }
+        }
+        if large {
+            return;
+        }
+
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(egui::RichText::new(&e.name).strong().size(14.0)).wrap());
+        ui.add_space(4.0);
+        egui::Grid::new("preview-details").num_columns(2).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+            let weak = ui.visuals().weak_text_color();
+            let row = |ui: &mut Ui, k: &str, v: String| {
+                ui.label(egui::RichText::new(k).color(weak));
+                ui.label(v);
+                ui.end_row();
+            };
+            row(ui, "Type", e.type_label());
+            if !e.is_dir {
+                row(ui, "Size", human_size(e.size));
+            }
+            if let Some(PreviewData::Folder(Some(count))) = &data {
+                row(ui, "Contains", format!("{count} item{}", if *count == 1 { "" } else { "s" }));
+            }
+            if let Some(m) = e.modified {
+                let dt: chrono::DateTime<chrono::Local> = m.into();
+                row(ui, "Modified", dt.format("%m/%d/%Y %I:%M %p").to_string());
+            }
+        });
+    }
+
+    /// Move the selection to the previous (-1) or next (+1) item, for quick look.
+    fn step_selection(&mut self, delta: isize) {
+        let show_hidden = self.settings.show_hidden;
+        let t = &mut self.tabs[self.active];
+        let visible = t.visible(show_hidden);
+        let Some(cur) = visible.iter().position(|&i| t.selected.contains(&t.entries[i].path)) else { return };
+        let next = (cur as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        let p = t.entries[visible[next]].path.clone();
+        t.selected.clear();
+        t.selected.insert(p.clone());
+        t.anchor = Some(next);
+        t.scroll_to = Some(p);
+    }
+
+    fn quick_look_keys(&mut self, ctx: &egui::Context) {
+        let (close, prev, next) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Space) || i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft) || i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight) || i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            )
+        });
+        if close {
+            self.quick_look = false;
+        } else if prev {
+            self.step_selection(-1);
+        } else if next {
+            self.step_selection(1);
+        }
+    }
+
+    /// A large preview over the window: Space or Esc closes it, arrows move through the folder.
+    fn quick_look_window(&mut self, ctx: &egui::Context) {
+        if !self.quick_look {
+            return;
+        }
+        let Some(e) = self.selected_entry() else {
+            self.quick_look = false;
+            return;
+        };
+        let show_hidden = self.settings.show_hidden;
+        let t = &self.tabs[self.active];
+        let visible = t.visible(show_hidden);
+        let pos = visible.iter().position(|&i| t.entries[i].path == e.path).map_or(0, |p| p + 1);
+        let total = visible.len();
+        let screen = ctx.content_rect();
+        let size = vec2(screen.width() * 0.82, screen.height() * 0.84);
+        let mut close = false;
+        let mut step = 0isize;
+        let modal = egui::Modal::new(egui::Id::unique("quick-look")).show(ctx, |ui| {
+            ui.set_width(size.x);
+            ui.set_height(size.y);
+            ui.horizontal(|ui| {
+                let icon = self.icons.for_item(&e.path, e.is_dir, e.is_drive);
+                let (r, _) = ui.allocate_exact_size(vec2(20.0, 28.0), Sense::hover());
+                icons::draw(ui.painter(), pos2(r.left(), r.center().y), icon, "📄", ui.visuals().text_color(), false);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = widgets::close_button(ui).clicked();
+                    if ui.add_enabled(pos < total, egui::Button::new("→")).on_hover_text("Next (→)").clicked() {
+                        step = 1;
+                    }
+                    if ui.add_enabled(pos > 1, egui::Button::new("←")).on_hover_text("Previous (←)").clicked() {
+                        step = -1;
+                    }
+                    ui.weak(format!("{pos} of {total}"));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let size = if e.is_dir { String::new() } else { format!("  ·  {}", human_size(e.size)) };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{}{size}", e.name)).strong()).truncate());
+                    });
+                });
+            });
+            ui.separator();
+            self.preview_item(ui, &e, true);
+        });
+        self.overlay_rects.push(modal.response.rect);
+        if close || modal.should_close() {
+            self.quick_look = false;
+        } else if step != 0 {
+            self.step_selection(step);
+        }
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(paths) = self.confirm_delete.clone() else { return };
         let network = paths.iter().any(|p| fm_core::is_network_path(p));
@@ -2283,7 +2695,9 @@ impl eframe::App for App {
             || self.addr.editing
             || self.tabs[self.active].renaming.is_some()
             || ctx.egui_wants_keyboard_input();
-        if self.confirm_delete.is_none() {
+        if self.quick_look {
+            self.quick_look_keys(&ctx);
+        } else if self.confirm_delete.is_none() {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -2315,7 +2729,20 @@ impl eframe::App for App {
             .default_size(210.0)
             .size_range(140.0..=400.0)
             .show(ui, |ui| self.sidebar(ui, &mut actions));
+        if self.settings.preview_pane {
+            let pane = egui::Panel::right("preview")
+                .resizable(true)
+                .default_size(self.settings.preview_width)
+                .size_range(200.0..=720.0)
+                .show(ui, |ui| self.preview_pane(ui));
+            let width = pane.response.rect.width();
+            if (width - self.settings.preview_width).abs() > 1.0 {
+                self.settings.preview_width = width;
+                self.settings_dirty = true;
+            }
+        }
         egui::CentralPanel::default().show(ui, |ui| self.file_list(ui, &mut actions));
+        self.quick_look_window(&ctx);
         self.delete_dialog(&ctx);
         self.finish_drag(&ctx, &mut actions);
         self.external_drop(&ctx, &mut actions);
@@ -2416,6 +2843,58 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, icon: Option<egui::TextureId>, c: &
     }
 }
 
+/// One tile in the grid view: the picture (or icon) and up to two lines of name.
+#[allow(clippy::too_many_arguments)]
+fn paint_tile(
+    ui: &Ui,
+    rect: Rect,
+    e: &Entry,
+    thumb: Option<(egui::TextureId, egui::Vec2)>,
+    icon: Option<egui::TextureId>,
+    selected: bool,
+    hovered: bool,
+    cut: bool,
+    show_ext: bool,
+    side: f32,
+) {
+    let v = ui.visuals();
+    let p = ui.painter_at(rect);
+    if selected {
+        p.rect_filled(rect, 6.0, v.selection.bg_fill);
+    } else if hovered {
+        p.rect_filled(rect, 6.0, v.widgets.hovered.weak_bg_fill);
+    }
+    let faded = e.hidden || cut;
+    let tint = if faded { Color32::from_white_alpha(130) } else { Color32::WHITE };
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let area = Rect::from_center_size(pos2(rect.center().x, rect.top() + 6.0 + side / 2.0), vec2(side, side));
+    match thumb {
+        Some((tex, size)) => {
+            p.image(tex, crate::thumbs::fit(area, size), uv, tint);
+        }
+        None => match icon {
+            // Until the thumbnail arrives: the small icon, centred.
+            Some(tex) => {
+                p.image(tex, Rect::from_center_size(area.center(), vec2(32.0, 32.0)), uv, tint);
+            }
+            None => {
+                p.text(area.center(), Align2::CENTER_CENTER, style::icon_for(e.is_dir, e.is_drive, e.extension()), FontId::proportional(28.0), v.text_color());
+            }
+        },
+    }
+    let mut color = v.text_color();
+    if faded {
+        color = color.gamma_multiply(0.55);
+    }
+    let name = if e.is_drive { format!("{} Drive", e.name) } else { e.display(show_ext).to_string() };
+    let mut job = egui::text::LayoutJob::simple(name, FontId::proportional(13.0), color, rect.width() - 8.0);
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    job.halign = egui::Align::Center;
+    let galley = p.layout_job(job);
+    p.galley(pos2(rect.center().x, area.bottom() + 6.0), galley, color);
+}
+
 /// A full-width clickable sidebar row.
 fn nav_row(ui: &mut Ui, icon: Option<egui::TextureId>, glyph: &str, label: &str, selected: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
@@ -2473,15 +2952,26 @@ mod tests {
     #[test]
     fn selection_box_rows() {
         // Within one row, across rows, and dragged upwards.
-        assert_eq!(rows_in_box(5.0, 10.0, 10), Some((0, 0)));
-        assert_eq!(rows_in_box(5.0, ROW_H * 2.0 + 1.0, 10), Some((0, 2)));
-        assert_eq!(rows_in_box(ROW_H * 3.5, ROW_H * 1.5, 10), Some((1, 3)));
+        assert_eq!(rows_in_box(5.0, 10.0, 10, ROW_H), Some((0, 0)));
+        assert_eq!(rows_in_box(5.0, ROW_H * 2.0 + 1.0, 10, ROW_H), Some((0, 2)));
+        assert_eq!(rows_in_box(ROW_H * 3.5, ROW_H * 1.5, 10, ROW_H), Some((1, 3)));
         // Past the end is clipped; fully below the rows selects nothing.
-        assert_eq!(rows_in_box(ROW_H * 8.5, ROW_H * 50.0, 10), Some((8, 9)));
-        assert_eq!(rows_in_box(ROW_H * 12.0, ROW_H * 14.0, 10), None);
+        assert_eq!(rows_in_box(ROW_H * 8.5, ROW_H * 50.0, 10, ROW_H), Some((8, 9)));
+        assert_eq!(rows_in_box(ROW_H * 12.0, ROW_H * 14.0, 10, ROW_H), None);
         // Above the list (scrolling up past the top) and an empty list.
-        assert_eq!(rows_in_box(-40.0, ROW_H * 0.5, 10), Some((0, 0)));
-        assert_eq!(rows_in_box(-40.0, -10.0, 10), None);
-        assert_eq!(rows_in_box(0.0, 100.0, 0), None);
+        assert_eq!(rows_in_box(-40.0, ROW_H * 0.5, 10, ROW_H), Some((0, 0)));
+        assert_eq!(rows_in_box(-40.0, -10.0, 10, ROW_H), None);
+        assert_eq!(rows_in_box(0.0, 100.0, 0, ROW_H), None);
+    }
+
+    #[test]
+    fn selection_box_in_grid() {
+        // 3 tiles per row, 100 wide, 120 tall, 7 items: rows [0 1 2] [3 4 5] [6].
+        let lay = ItemLayout { grid: true, per_row: 3, item_w: 100.0, row_h: 120.0, pad_x: 0.0, side: 72.0 };
+        let p = |x: f32, y: f32| egui::pos2(x, y);
+        assert_eq!(items_in_box(&lay, p(10.0, 10.0), p(20.0, 20.0), 7), vec![0]);
+        assert_eq!(items_in_box(&lay, p(150.0, 10.0), p(250.0, 130.0), 7), vec![1, 2, 4, 5]);
+        assert_eq!(items_in_box(&lay, p(250.0, 300.0), p(10.0, 130.0), 7), vec![3, 4, 5, 6]);
+        assert!(items_in_box(&lay, p(320.0, 10.0), p(400.0, 200.0), 7).is_empty(), "beside the tiles");
     }
 }

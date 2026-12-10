@@ -9,11 +9,13 @@ pub mod entry;
 pub mod icons;
 pub mod ops;
 pub mod places;
+pub mod preview;
 pub mod props;
 pub mod search;
 pub mod settings;
 pub mod shell;
 pub mod single;
+pub mod thumbs;
 mod transfer;
 
 use std::path::Path;
