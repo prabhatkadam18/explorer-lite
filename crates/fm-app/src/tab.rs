@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
 
+/// A folder's items as read on a worker thread, and the order they were sorted in.
+type Listing = (io::Result<Vec<Entry>>, Option<(SortKey, bool)>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Location {
     Home,
@@ -60,7 +63,9 @@ pub struct Tab {
     back: Vec<Location>,
     fwd: Vec<Location>,
     pub entries: Vec<Entry>,
-    loading: Option<Receiver<io::Result<Vec<Entry>>>>,
+    /// A listing being read, and the order it is sorted in (sorted on the
+    /// reading thread, so big folders never hold up the window).
+    loading: Option<Receiver<Listing>>,
     search: Option<Search>,
     pub search_note: Option<String>,
     pub error: Option<String>,
@@ -214,8 +219,10 @@ impl Tab {
         let loc = self.loc.clone();
         let pinned = settings.pinned.clone();
         let recents = settings.recents.clone();
+        // Home and Recent keep their own order.
+        let order = matches!(self.loc, Location::Dir(_) | Location::ThisPc).then_some((self.sort, self.ascending));
         thread::spawn(move || {
-            let result = match loc {
+            let mut result = match loc {
                 Location::Dir(p) => entry::list_dir(&p),
                 Location::ThisPc => Ok(places::drives()),
                 Location::Recent => Ok(recents.iter().filter_map(|p| Entry::from_path(p).ok()).collect()),
@@ -232,7 +239,10 @@ impl Tab {
                 }
                 Location::Search { .. } => unreachable!(),
             };
-            let _ = tx.send(result);
+            if let (Ok(entries), Some((key, ascending))) = (&mut result, order) {
+                sort_entries(entries, key, ascending);
+            }
+            let _ = tx.send((result, order));
         });
         self.loading = Some(rx);
     }
@@ -242,14 +252,20 @@ impl Tab {
         let mut changed = false;
         if let Some(rx) = &self.loading {
             match rx.try_recv() {
-                Ok(Ok(mut entries)) => {
-                    // Home and Recent keep their own order.
-                    if matches!(self.loc, Location::Dir(_) | Location::ThisPc) {
+                Ok((Ok(mut entries), order)) => {
+                    // The sort order changed while it was being read: sort again here.
+                    if order.is_some() && order != Some((self.sort, self.ascending)) {
                         sort_entries(&mut entries, self.sort, self.ascending);
                     }
-                    let live: HashSet<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-                    self.selected.retain(|p| live.contains(p));
-                    self.entries = entries;
+                    if !self.selected.is_empty() {
+                        let live: HashSet<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
+                        self.selected.retain(|p| live.contains(p.as_path()));
+                    }
+                    let old = std::mem::replace(&mut self.entries, entries);
+                    // Freeing a big listing takes a few milliseconds: not on the window's thread.
+                    if old.len() > 2_000 {
+                        thread::spawn(move || drop(old));
+                    }
                     self.loading = None;
                     if let Some(p) = self.select_after_load.take() {
                         if let Some(i) = self.entries.iter().position(|e| fm_core::same_path(&e.path, &p)) {
@@ -266,7 +282,7 @@ impl Tab {
                     }
                     changed = true;
                 }
-                Ok(Err(e)) => {
+                Ok((Err(e), _)) => {
                     self.error = Some(e.to_string());
                     self.entries.clear();
                     self.loading = None;
@@ -352,6 +368,7 @@ impl Tab {
             .collect()
     }
 }
+
 
 #[cfg(test)]
 mod tests {

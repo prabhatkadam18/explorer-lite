@@ -1,6 +1,7 @@
 //! The egui front end. All file-system work goes through `fm_core`.
 
 use crate::icons::{self, IconCache};
+use crate::item_menu::{self, ItemMenu, Ours, Pick, Quick};
 use crate::address_bar::{AddrOut, AddressBar};
 use crate::drag::{self, Drag};
 use crate::props_view::{PropsOut, PropsView};
@@ -67,6 +68,12 @@ struct Finished {
     cancelled: bool,
     /// egui time when it ended, to clear successful tasks after a moment.
     at: f64,
+}
+
+/// What an open Windows menu was shown for, to act on its answer.
+enum MenuCtx {
+    Folder { dir: PathBuf },
+    Items { p: PathBuf, paths: Vec<PathBuf>, single_dir: bool, virtual_loc: bool },
 }
 
 enum PreviewState {
@@ -318,7 +325,6 @@ enum Action {
     NavigateNewTab(Location),
     Address(String),
     Open(PathBuf, bool),
-    OpenWith(PathBuf),
     Back,
     Forward,
     Up,
@@ -343,20 +349,22 @@ enum Action {
     CopyText(String),
     Undo,
     Redo,
-    Properties(Vec<PathBuf>),
     PropertiesOfSelection,
     Drop { paths: Vec<PathBuf>, dest: PathBuf, mv: bool },
-    Reveal(PathBuf),
     RemoveRecent(PathBuf),
     ClearRecents,
     SetSort(SortKey),
     RunSearch,
     SettingsChanged,
     SetDefault(bool),
+    AskReset,
     SetView(ViewMode),
     GridSize(f32),
     TogglePreview,
     QuickLook,
+    /// Show the Windows right-click menu: for this item (and the rest of the
+    /// selection), or for the open folder's empty space.
+    ShellMenu(Option<PathBuf>),
     SortBy(SortKey, bool),
 }
 
@@ -384,10 +392,28 @@ pub struct App {
     quick_look: bool,
     /// Settings changed by dragging (pane width): saved when the mouse is released.
     settings_dirty: bool,
+    /// Refresh the open folder at these times (after Windows ran a menu command
+    /// that may have created or changed files).
+    refresh_at: Vec<f64>,
+    /// The helper thread that reads Windows' right-click menus and runs their commands.
+    menus: fm_core::shellmenu::ShellMenus,
+    /// The open right-click menu, and what it was opened for.
+    menu: Option<(ItemMenu, MenuCtx)>,
+    /// Windows' commands from earlier menus, by kind of item, so a menu opens at once.
+    menu_cache: std::collections::HashMap<String, item_menu::Cached>,
+    /// A Windows command picked from an earlier list, waiting for the fresh one
+    /// (its reading, the pick, and when it was picked).
+    pending_run: Option<(u64, item_menu::WinPick, f64)>,
+    /// Menus being read ahead of time: their kind and the commands they leave out.
+    prefetching: std::collections::HashMap<u64, (String, &'static [&'static str])>,
+    /// The folder whose menus were last read ahead of time.
+    prefetched_dir: Option<PathBuf>,
     status: String,
     confirm_delete: Option<Vec<PathBuf>>,
     /// The delete dialog is confirming an undo of a copy (on a network share).
     confirm_for_undo: bool,
+    /// The reset dialog is open; the bool is "also reset Explorer Lite's settings".
+    confirm_reset: Option<bool>,
     drives: Vec<Entry>,
     drives_rx: Option<Receiver<Vec<Entry>>>,
     known: Vec<(&'static str, PathBuf)>,
@@ -397,6 +423,8 @@ pub struct App {
     icons: IconCache,
     /// Our window, as owner for clipboard writes.
     hwnd: isize,
+    /// Redraws the window from background threads.
+    waker: Waker,
     /// Tabs drawn in the title bar (native caption removed).
     custom_frame: bool,
     addr: AddressBar,
@@ -405,29 +433,46 @@ pub struct App {
     drag: Option<Drag>,
 }
 
+/// Redraws the window once it exists. Background work started before the
+/// window (to overlap with its creation) wakes the app through this.
+#[derive(Clone, Default)]
+struct Waker(std::sync::Arc<std::sync::OnceLock<egui::Context>>);
+
+impl Waker {
+    fn wake(&self) {
+        if let Some(ctx) = self.0.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, requests: Vec<fm_core::cli::Request>, single_instance: bool) -> App {
+    /// Start everything that does not need the window: settings, the first
+    /// folder listing, icon and menu helpers. Windows takes a while to create
+    /// the window and its graphics; this runs before, so the work overlaps.
+    pub fn early(requests: Vec<fm_core::cli::Request>, single_instance: bool) -> App {
         let settings = Settings::load();
         let known = places::known_folders();
-        style::install_fonts(&cc.egui_ctx);
-        style::apply(&cc.egui_ctx, settings.dark_mode);
+        let waker = Waker::default();
         // Later launches send their requests here instead of opening a second window.
         let ipc_rx = single_instance
             .then(|| {
                 let (tx, rx) = channel();
-                let ctx = cc.egui_ctx.clone();
+                let w = waker.clone();
                 fm_core::single::listen(move |msg| {
                     let _ = tx.send(msg);
-                    ctx.request_repaint();
+                    w.wake();
                 })
                 .then_some(rx)
             })
             .flatten();
-        let hwnd = window_handle(cc);
-        let custom_frame = crate::chrome::install(hwnd, &cc.egui_ctx);
+        let mut icons = IconCache::new(known.iter().map(|(_, p)| p.as_path()));
+        // The first icon Windows hands out is slow (it loads its icon code); get it over with now.
+        icons.warm(known.iter().map(|(_, p)| p.as_path()).chain(settings.pinned.iter().map(PathBuf::as_path)));
         let mut app = App {
-            hwnd,
-            custom_frame,
+            hwnd: 0,
+            custom_frame: false,
+            waker: waker.clone(),
             addr: AddressBar::default(),
             undo: UndoStack::default(),
             props: None,
@@ -440,6 +485,16 @@ impl App {
             preview: None,
             quick_look: false,
             settings_dirty: false,
+            refresh_at: Vec::new(),
+            menus: {
+                let w = waker.clone();
+                fm_core::shellmenu::ShellMenus::new(move || w.wake())
+            },
+            menu: None,
+            menu_cache: Default::default(),
+            pending_run: None,
+            prefetching: Default::default(),
+            prefetched_dir: None,
             settings,
             active: 0,
             clipboard: None,
@@ -450,9 +505,10 @@ impl App {
             status: String::new(),
             confirm_delete: None,
             confirm_for_undo: false,
+            confirm_reset: None,
             drives: Vec::new(),
             drives_rx: None,
-            icons: IconCache::new(known.iter().map(|(_, p)| p.as_path())),
+            icons,
             known,
             focus_address: false,
             focus_filter: false,
@@ -465,6 +521,17 @@ impl App {
         }
         app.active = app.tabs.len() - 1;
         app
+    }
+
+    /// The window is ready: style it, take over its title bar, and let the
+    /// background work started in `early` wake it.
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        style::install_fonts(&cc.egui_ctx);
+        style::apply(&cc.egui_ctx, self.settings.dark_mode);
+        self.hwnd = window_handle(cc);
+        self.custom_frame = crate::chrome::install(self.hwnd, &cc.egui_ctx);
+        let _ = self.waker.0.set(cc.egui_ctx.clone());
+        cc.egui_ctx.request_repaint();
     }
 
     fn refresh_drives(&mut self) {
@@ -607,6 +674,27 @@ impl App {
         let mut busy = self.running() > 0 || self.drives_rx.is_some();
         busy |= self.icons.poll(ctx);
         busy |= self.thumbs.poll(ctx);
+        while let Ok(event) = self.menus.rx.try_recv() {
+            self.menu_event(ctx, event);
+        }
+        self.prefetch_menus();
+        if let Some((_, pick, at)) = &self.pending_run {
+            // The fresh list did not have it (a program removed the command, say).
+            if ctx.input(|i| i.time) - at > 5.0 {
+                self.status = format!("\"{}\" is not available any more", pick.path.last().map_or("", |s| s.as_str()));
+                self.pending_run = None;
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if !self.refresh_at.is_empty() {
+            let now = ctx.input(|i| i.time);
+            if self.refresh_at.iter().any(|&t| t <= now) {
+                self.refresh_at.retain(|&t| t > now);
+                let s = &self.settings;
+                self.tabs[self.active].load(s, true);
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
             self.settings_dirty = false;
             self.save_settings();
@@ -692,6 +780,234 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// The right-click menu: quick buttons and Explorer Lite's own commands at
+    /// once, Windows' commands as soon as the helper thread has read them.
+    fn shell_menu(&mut self, ctx: &egui::Context, item: Option<PathBuf>) {
+        use fm_core::shellmenu::Target as MenuTarget;
+        let extended = ctx.input(|i| i.modifiers.shift);
+        let pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+        let active = self.active;
+        let has_clip = fm_core::clipboard::has_files() || self.clipboard.is_some();
+        let quick = |icon: BarIcon, id: u32, tip: &'static str, enabled: bool| Quick { icon, id, tip, enabled };
+
+        let Some(p) = item else {
+            // The open folder's empty space.
+            let Some(dir) = self.tabs[active].loc.dir().map(Path::to_path_buf) else { return };
+            let quick = vec![
+                quick(BarIcon::NewFolder, 10, "New folder (Ctrl+Shift+N)", true),
+                quick(BarIcon::Paste, 11, "Paste (Ctrl+V)", has_clip),
+                quick(BarIcon::Properties, 17, "Properties", true),
+            ];
+            let ours = vec![
+                Ours::cmd(12, "Refresh", true),
+                Ours::Separator,
+                if self.settings.is_pinned(&dir) { Ours::cmd(14, "Unpin this folder", true) } else { Ours::cmd(13, "Pin this folder", true) },
+                Ours::cmd(15, "Copy path", true),
+                Ours::cmd(16, "Open in Windows Explorer", true),
+            ];
+            let token = self.menus.list(MenuTarget::Folder(dir.clone()), extended);
+            let key = item_menu::key_for_background(extended);
+            let cached = self.menu_cache.get(&key).cloned();
+            let menu = ItemMenu::new(token, key, pos, quick, ours, item_menu::HIDE_FOR_BACKGROUND, cached);
+            self.menu = Some((menu, MenuCtx::Folder { dir }));
+            return;
+        };
+
+        // Items: the selection if the item is part of it, else just the item;
+        // Windows' menu works on items in one folder.
+        let t = &self.tabs[active];
+        let mut paths = t.selected_paths();
+        if !paths.contains(&p) {
+            paths = vec![p.clone()];
+        }
+        let parent = p.parent().map(Path::to_path_buf);
+        paths.retain(|x| x.parent().map(Path::to_path_buf) == parent);
+        let is_dir = |x: &Path| t.entries.iter().find(|e| e.path == x).is_some_and(|e| e.is_dir);
+        let single_dir = paths.len() == 1 && is_dir(&p);
+        let in_recent = matches!(t.loc, Location::Recent) && self.settings.recents.contains(&p);
+        let virtual_loc = matches!(t.loc, Location::Home | Location::ThisPc | Location::Recent);
+        // Make the selection match what the menu acts on.
+        self.tabs[active].selected = paths.iter().cloned().collect();
+
+        let mut quick_row = vec![quick(BarIcon::Cut, 20, "Cut (Ctrl+X)", true), quick(BarIcon::Copy, 21, "Copy (Ctrl+C)", true)];
+        if single_dir {
+            quick_row.push(quick(BarIcon::Paste, 22, "Paste into this folder", has_clip));
+        }
+        quick_row.extend([
+            quick(BarIcon::Rename, 23, "Rename (F2)", !virtual_loc),
+            quick(BarIcon::Delete, 24, "Delete (Del)", !virtual_loc),
+            quick(BarIcon::Properties, 25, "Properties (Alt+Enter)", true),
+        ]);
+        let mut ours = Vec::new();
+        if single_dir {
+            ours.push(Ours::cmd(1, "Open in new tab", true));
+            if self.settings.is_pinned(&p) {
+                ours.push(Ours::cmd(3, "Unpin from sidebar", true));
+            } else {
+                ours.push(Ours::cmd(2, "Pin to sidebar", true));
+            }
+        }
+        ours.push(Ours::cmd(4, "Copy path", true));
+        if in_recent {
+            ours.push(Ours::cmd(5, "Remove from Recent", true));
+        }
+        // Items of the same kind get the same Windows commands: folders, drives, or files by type.
+        let t = &self.tabs[active];
+        let key = item_menu::key_for_items(&paths, |x| t.entries.iter().find(|e| e.path == x).is_some_and(|e| e.is_dir), extended);
+        let cached = self.menu_cache.get(&key).cloned();
+        let token = self.menus.list(MenuTarget::Items(paths.clone()), extended);
+        let menu = ItemMenu::new(token, key, pos, quick_row, ours, item_menu::HIDE_FOR_ITEMS, cached);
+        self.menu = Some((menu, MenuCtx::Items { p, paths, single_dir, virtual_loc }));
+    }
+
+    /// An answer from the helper thread: a menu's Windows commands, or a command that ran.
+    fn menu_event(&mut self, ctx: &egui::Context, event: fm_core::shellmenu::Event) {
+        use fm_core::shellmenu::Event;
+        match event {
+            Event::Listed { token, result } => {
+                if let Some((key, hide)) = self.prefetching.remove(&token) {
+                    if let Ok(entries) = result {
+                        self.menu_cache.entry(key).or_insert_with(|| item_menu::Cached::new(ctx, entries, hide));
+                    }
+                    return;
+                }
+                // A command picked from last time's list: find it in this one and run it.
+                if let (Some((t, pick, _)), Ok(entries)) = (&self.pending_run, &result) {
+                    if *t == token {
+                        if let Some(id) = item_menu::find(entries, pick.verb.as_deref(), &pick.path) {
+                            self.menus.run(token, id);
+                            self.pending_run = None;
+                        }
+                    }
+                }
+                if let Some((menu, _)) = &mut self.menu {
+                    if menu.token == token {
+                        menu.listed(ctx, result);
+                        if let Some(c) = menu.to_cache() {
+                            self.menu_cache.insert(menu.key.clone(), c);
+                        }
+                    }
+                }
+            }
+            Event::Ran { result: Ok(()), .. } => {
+                // Windows may have made or changed files ("New", "7-Zip", ...): show them.
+                let now = ctx.input(|i| i.time);
+                self.refresh_at.extend([now + 0.4, now + 2.0]);
+            }
+            Event::Ran { result: Err(e), .. } => self.status = format!("The command failed: {e}"),
+        }
+    }
+
+    /// Draw the open right-click menu and act on what is picked.
+    fn draw_menu(&mut self, ctx: &egui::Context) {
+        let Some((menu, _)) = &mut self.menu else { return };
+        let (open, pick) = menu.show(ctx);
+        let token = menu.token;
+        let Some((_, mctx)) = (if open { None } else { self.menu.take() }) else {
+            return;
+        };
+        if let Some(pick) = pick {
+            self.menu_pick(ctx, token, mctx, pick);
+        }
+    }
+
+    fn menu_pick(&mut self, ctx: &egui::Context, token: u64, menu: MenuCtx, pick: Pick) {
+        match menu {
+            MenuCtx::Folder { dir } => match pick {
+                Pick::Ours(10) => self.apply_one(ctx, Action::NewFolder),
+                Pick::Ours(11) => self.apply_one(ctx, Action::Paste(None)),
+                Pick::Ours(12) => self.apply_one(ctx, Action::Refresh),
+                Pick::Ours(13) => self.apply_one(ctx, Action::Pin(dir)),
+                Pick::Ours(14) => self.apply_one(ctx, Action::Unpin(dir)),
+                Pick::Ours(15) => self.apply_one(ctx, Action::CopyPath(vec![dir])),
+                Pick::Ours(16) => {
+                    if let Err(e) = shell::open_in_explorer(&dir) {
+                        self.status = e.to_string();
+                    }
+                }
+                Pick::Ours(17) => self.props = Some(PropsView::new(vec![dir])),
+                Pick::Ours(_) => {}
+                // "New > Folder" makes the folder here, ready to be named.
+                Pick::Windows(w) if w.verb.as_deref() == Some("newfolder") => self.apply_one(ctx, Action::NewFolder),
+                Pick::Windows(w) => self.run_windows_command(ctx, token, w),
+            },
+            MenuCtx::Items { p, paths, single_dir, virtual_loc } => match pick {
+                Pick::Ours(1) => self.apply_one(ctx, Action::NavigateNewTab(Location::Dir(p))),
+                Pick::Ours(2) => self.apply_one(ctx, Action::Pin(p)),
+                Pick::Ours(3) => self.apply_one(ctx, Action::Unpin(p)),
+                Pick::Ours(4) => self.apply_one(ctx, Action::CopyPath(paths)),
+                Pick::Ours(5) => self.apply_one(ctx, Action::RemoveRecent(p)),
+                Pick::Ours(20) => self.apply_one(ctx, Action::Cut),
+                Pick::Ours(21) => self.apply_one(ctx, Action::Copy),
+                Pick::Ours(22) if single_dir => self.apply_one(ctx, Action::Paste(Some(p))),
+                Pick::Ours(23) if !virtual_loc => self.apply_one(ctx, Action::StartRename),
+                Pick::Ours(24) if !virtual_loc => self.apply_one(ctx, Action::AskDelete),
+                Pick::Ours(25) => self.apply_one(ctx, Action::PropertiesOfSelection),
+                Pick::Ours(_) => {}
+                Pick::Windows(w) => {
+                    let all_dirs = paths.iter().all(|x| self.tabs[self.active].entries.iter().any(|e| e.path == *x && e.is_dir));
+                    let opens_folder = matches!(w.verb.as_deref(), Some("open" | "explore" | "explorerlite" | "opennewwindow"));
+                    if all_dirs && opens_folder {
+                        // Folders open here: one in this tab, several in new tabs.
+                        if let [only] = paths.as_slice() {
+                            self.apply_one(ctx, Action::Open(only.clone(), true));
+                        } else {
+                            for x in paths {
+                                self.apply_one(ctx, Action::NavigateNewTab(Location::Dir(x)));
+                            }
+                        }
+                    } else {
+                        self.run_windows_command(ctx, token, w);
+                    }
+                }
+            },
+        }
+    }
+
+    /// When a folder has opened, read the right-click menus for its empty space
+    /// and for each kind of item in it ahead of time, so the first right-click
+    /// opens at once too. Kinds already known are skipped.
+    fn prefetch_menus(&mut self) {
+        use fm_core::shellmenu::Target as MenuTarget;
+        const MOST: usize = 8;
+        let t = &self.tabs[self.active];
+        let Some(dir) = t.loc.dir() else { return };
+        if t.is_busy() || self.prefetched_dir.as_deref().is_some_and(|d| fm_core::same_path(d, dir)) {
+            return;
+        }
+        self.prefetched_dir = Some(dir.to_path_buf());
+        let known = |key: &String| self.menu_cache.contains_key(key) || self.prefetching.values().any(|(k, _)| k == key);
+        let mut wanted: Vec<(String, MenuTarget, &'static [&'static str])> = Vec::new();
+        let bg = item_menu::key_for_background(false);
+        if !known(&bg) {
+            wanted.push((bg, MenuTarget::Folder(dir.to_path_buf()), item_menu::HIDE_FOR_BACKGROUND));
+        }
+        for e in &t.entries {
+            if wanted.len() >= MOST {
+                break;
+            }
+            let key = item_menu::key_for_items(std::slice::from_ref(&e.path), |_| e.is_dir, false);
+            if !known(&key) && !wanted.iter().any(|(k, ..)| *k == key) {
+                wanted.push((key, MenuTarget::Items(vec![e.path.clone()]), item_menu::HIDE_FOR_ITEMS));
+            }
+        }
+        for (key, target, hide) in wanted {
+            let token = self.menus.prefetch(target);
+            self.prefetching.insert(token, (key, hide));
+        }
+    }
+
+    /// Have Windows run a command. One picked from last time's list waits for
+    /// the fresh list (a moment), where it is found again by name.
+    fn run_windows_command(&mut self, ctx: &egui::Context, token: u64, w: item_menu::WinPick) {
+        if w.from_cache {
+            let now = ctx.input(|i| i.time);
+            self.pending_run = Some((token, w, now));
+        } else {
+            self.menus.run(token, w.id);
+        }
+    }
+
     /// Keep a closed tab (and where it was) so Ctrl+Shift+T can bring it back.
     fn remember_closed(&mut self, index: usize, tab: &Tab) {
         const MAX_CLOSED: usize = 25;
@@ -768,11 +1084,6 @@ impl App {
                         }
                         Err(e) => self.status = format!("{}: {e}", path.display()),
                     }
-                }
-            }
-            Action::OpenWith(path) => {
-                if let Err(e) = shell::open_with(&path) {
-                    self.status = e.to_string();
                 }
             }
             Action::Back => {
@@ -975,11 +1286,6 @@ impl App {
             }
             Action::Undo => self.do_undo(false),
             Action::Redo => self.do_redo(),
-            Action::Properties(paths) => {
-                if !paths.is_empty() {
-                    self.props = Some(PropsView::new(paths));
-                }
-            }
             Action::PropertiesOfSelection => {
                 let t = &self.tabs[active];
                 let mut paths = t.selected_paths();
@@ -1001,11 +1307,6 @@ impl App {
             Action::CopyText(text) => {
                 ctx.copy_text(text);
                 self.status = "Address copied".into();
-            }
-            Action::Reveal(p) => {
-                if let Err(e) = shell::reveal_in_explorer(&p) {
-                    self.status = e.to_string();
-                }
             }
             Action::RemoveRecent(p) => {
                 self.settings.remove_recent(&p);
@@ -1038,6 +1339,7 @@ impl App {
                     None => self.status = "Open a folder to search in it".into(),
                 }
             }
+            Action::AskReset => self.confirm_reset = Some(true),
             Action::SetDefault(on) => {
                 let result = if on {
                     std::env::current_exe().and_then(|exe| fm_core::default_fm::register(&exe))
@@ -1067,6 +1369,7 @@ impl App {
                 self.settings.preview_pane = !self.settings.preview_pane;
                 self.save_settings();
             }
+            Action::ShellMenu(item) => self.shell_menu(ctx, item),
             Action::QuickLook => {
                 if self.tabs[active].selected.len() == 1 {
                     self.quick_look = !self.quick_look;
@@ -1743,6 +2046,15 @@ impl App {
                 {
                     actions.push(Action::SetDefault(is_default));
                 }
+                ui.separator();
+                if ui
+                    .button("Reset to Windows defaults…")
+                    .on_hover_text("Undo everything Explorer Lite changed in Windows")
+                    .clicked()
+                {
+                    actions.push(Action::AskReset);
+                    ui.close();
+                }
             });
             view_resp.on_hover_text("View options");
         });
@@ -2002,7 +2314,6 @@ impl App {
         let icons = &mut self.icons;
         let drag = &mut self.drag;
         let marquee = &mut self.marquee;
-        let has_clip = fm_core::clipboard::has_files() || self.clipboard.is_some();
         let cut_paths: Vec<PathBuf> = match &self.clipboard {
             Some(c) if c.cut => c.paths.clone(),
             _ => Vec::new(),
@@ -2010,7 +2321,6 @@ impl App {
         let thumbs = &mut self.thumbs;
         let t = &mut self.tabs[self.active];
         let visible = t.visible(settings.show_hidden);
-        let virtual_loc = matches!(t.loc, Location::Home | Location::ThisPc | Location::Recent);
         let in_dir = t.loc.dir().is_some();
         let ppp = ui.ctx().pixels_per_point();
 
@@ -2110,41 +2420,18 @@ impl App {
             t.selected.clear();
             t.anchor = None;
         }
-        bg.context_menu(|ui| {
-            if ui.add_enabled(in_dir, egui::Button::new("New folder")).clicked() {
-                actions.push(Action::NewFolder);
-                ui.close();
-            }
-            if ui.add_enabled(in_dir && has_clip, egui::Button::new("Paste")).clicked() {
-                actions.push(Action::Paste(None));
-                ui.close();
-            }
-            if ui.button("Refresh").clicked() {
-                actions.push(Action::Refresh);
-                ui.close();
-            }
-            if let Some(d) = t.loc.dir() {
-                ui.separator();
-                if !settings.is_pinned(d) && ui.button("Pin this folder").clicked() {
-                    actions.push(Action::Pin(d.to_path_buf()));
+        if in_dir && bg.secondary_clicked() {
+            actions.push(Action::ShellMenu(None));
+        }
+        // Home, This PC, Recent: no folder to ask Windows about; a short menu of ours.
+        if !in_dir {
+            bg.context_menu(|ui| {
+                if ui.button("Refresh").clicked() {
+                    actions.push(Action::Refresh);
                     ui.close();
                 }
-                if ui.button("Copy path").clicked() {
-                    actions.push(Action::CopyPath(vec![d.to_path_buf()]));
-                    ui.close();
-                }
-                if ui.button("Open in Windows Explorer").clicked() {
-                    if let Err(e) = shell::open_in_explorer(d) {
-                        eprintln!("{e}");
-                    }
-                    ui.close();
-                }
-                if ui.button("Properties").clicked() {
-                    actions.push(Action::Properties(vec![d.to_path_buf()]));
-                    ui.close();
-                }
-            }
-        });
+            });
+        }
 
         // Keep the keyboard-selected row in view.
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
@@ -2334,79 +2621,9 @@ impl App {
                     }
                 }
 
-                resp.context_menu(|ui| {
-                    if ui.button("Open").clicked() {
-                        actions.push(Action::Open(e.path.clone(), e.is_dir));
-                        ui.close();
-                    }
-                    if e.is_dir {
-                        if ui.button("Open in new tab").clicked() {
-                            actions.push(Action::NavigateNewTab(Location::Dir(e.path.clone())));
-                            ui.close();
-                        }
-                        if settings.is_pinned(&e.path) {
-                            if ui.button("Unpin from sidebar").clicked() {
-                                actions.push(Action::Unpin(e.path.clone()));
-                                ui.close();
-                            }
-                        } else if ui.button("Pin to sidebar").clicked() {
-                            actions.push(Action::Pin(e.path.clone()));
-                            ui.close();
-                        }
-                    } else if ui.button("Open with…").clicked() {
-                        actions.push(Action::OpenWith(e.path.clone()));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if !virtual_loc {
-                        if ui.button("Cut").clicked() {
-                            actions.push(Action::Cut);
-                            ui.close();
-                        }
-                    }
-                    if ui.button("Copy").clicked() {
-                        actions.push(Action::Copy);
-                        ui.close();
-                    }
-                    if e.is_dir && has_clip && ui.button("Paste into folder").clicked() {
-                        actions.push(Action::Paste(Some(e.path.clone())));
-                        ui.close();
-                    }
-                    if !virtual_loc {
-                        ui.separator();
-                        if ui.button("Rename").clicked() {
-                            actions.push(Action::StartRename);
-                            ui.close();
-                        }
-                        if ui.button("Delete").clicked() {
-                            actions.push(Action::AskDelete);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Copy path").clicked() {
-                        let paths: Vec<PathBuf> = entries
-                            .iter()
-                            .filter(|x| selected.contains(&x.path))
-                            .map(|x| x.path.clone())
-                            .collect();
-                        actions.push(Action::CopyPath(paths));
-                        ui.close();
-                    }
-                    if ui.button("Show in Windows Explorer").clicked() {
-                        actions.push(Action::Reveal(e.path.clone()));
-                        ui.close();
-                    }
-                    if virtual_loc && settings.recents.iter().any(|p| p == &e.path) && ui.button("Remove from Recent").clicked() {
-                        actions.push(Action::RemoveRecent(e.path.clone()));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Properties").clicked() {
-                        actions.push(Action::PropertiesOfSelection);
-                        ui.close();
-                    }
-                });
+                if resp.secondary_clicked() {
+                    actions.push(Action::ShellMenu(Some(e.path.clone())));
+                }
             }
             }
         });
@@ -2711,6 +2928,51 @@ impl App {
         }
     }
 
+    /// "Reset to Windows defaults": says what it will undo, then does it.
+    fn reset_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut also_settings) = self.confirm_reset else { return };
+        let mut decision = None;
+        egui::Window::new("Reset to Windows defaults")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label("This undoes what Explorer Lite has changed in Windows:");
+                ui.add_space(4.0);
+                ui.label("• Folders, drives and Win+E open in Windows Explorer again (if Explorer Lite was the default file manager).");
+                ui.add_space(6.0);
+                ui.checkbox(&mut also_settings, "Also reset Explorer Lite's own settings (pinned folders, recent items, view options)");
+                ui.add_space(6.0);
+                ui.weak("Your files are not touched. To do this without opening the app: explorer-lite.exe --reset");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        decision = Some(false);
+                    }
+                });
+            });
+        match decision {
+            Some(true) => {
+                self.confirm_reset = None;
+                let report = fm_core::reset::reset_to_windows_defaults(also_settings);
+                self.is_default = fm_core::default_fm::is_registered();
+                if also_settings {
+                    // Start over from the defaults, without writing a settings file again.
+                    self.settings = Settings::default();
+                    style::apply(ctx, self.settings.dark_mode);
+                    self.refresh_all();
+                }
+                self.status = report.summary().replace('\n', "  ");
+            }
+            Some(false) => self.confirm_reset = None,
+            None => self.confirm_reset = Some(also_settings),
+        }
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(paths) = self.confirm_delete.clone() else { return };
         let network = paths.iter().any(|p| fm_core::is_network_path(p));
@@ -2783,10 +3045,12 @@ impl eframe::App for App {
             || self.confirm_delete.is_some()
             || self.addr.editing
             || self.tabs[self.active].renaming.is_some()
+            || self.menu.is_some()
+            || item_menu::is_open(&ctx)
             || ctx.egui_wants_keyboard_input();
         if self.quick_look {
             self.quick_look_keys(&ctx);
-        } else if self.confirm_delete.is_none() {
+        } else if self.confirm_delete.is_none() && self.confirm_reset.is_none() && self.menu.is_none() {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -2831,8 +3095,10 @@ impl eframe::App for App {
             }
         }
         egui::CentralPanel::default().show(ui, |ui| self.file_list(ui, &mut actions));
+        self.draw_menu(&ctx);
         self.quick_look_window(&ctx);
         self.delete_dialog(&ctx);
+        self.reset_dialog(&ctx);
         self.finish_drag(&ctx, &mut actions);
         self.external_drop(&ctx, &mut actions);
 

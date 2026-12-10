@@ -6,6 +6,7 @@ mod app;
 mod chrome;
 mod drag;
 mod icons;
+mod item_menu;
 mod props_view;
 mod style;
 mod tab;
@@ -18,9 +19,18 @@ use fm_core::cli::{self, Parsed, Request};
 use fm_core::{default_fm, single};
 use std::path::Path;
 
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
+
+    // `--reset`: undo everything Explorer Lite changed in Windows, and its
+    // settings, without opening a window (works even if the app will not start).
+    if has(cli::FLAG_RESET) {
+        let report = fm_core::reset::reset_to_windows_defaults(true);
+        message_box("Explorer Lite: reset to Windows defaults", &report.summary());
+        std::process::exit(if report.errors.is_empty() { 0 } else { 1 });
+    }
 
     // `--set-default` / `--unset-default`: change the registration and exit.
     if has(cli::FLAG_SET_DEFAULT) || has(cli::FLAG_UNSET_DEFAULT) {
@@ -69,10 +79,16 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
     };
+    // Settings, the first folder and the helpers start now, while Windows
+    // creates the window (which takes most of the start-up time).
+    let mut app = app::App::early(requests, single_instance);
     eframe::run_native(
         "Explorer Lite",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, requests, single_instance)))),
+        Box::new(move |cc| {
+            app.attach(cc);
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -93,4 +109,20 @@ fn hand_to_explorer(args: &[String]) {
     }
     let _ = std::fs::write(&stamp, &key);
     let _ = std::process::Command::new("explorer.exe").args(args).spawn();
+}
+
+/// A plain Windows message box (the app has no console window to print to).
+fn message_box(title: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (t, m) = (w(title), w(text));
+        // SAFETY: NUL-terminated strings; no owner window.
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+    #[cfg(not(windows))]
+    println!("{title}\n{text}");
 }

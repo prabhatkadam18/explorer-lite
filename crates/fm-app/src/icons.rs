@@ -26,6 +26,19 @@ impl IconCache {
         }
     }
 
+    /// Ask ahead of time for the icons every window shows: folders, plain
+    /// files, and the sidebar's folders (Desktop, Downloads, ...).
+    pub fn warm<'a>(&mut self, sidebar: impl IntoIterator<Item = &'a Path>) {
+        for key in [IconKey::Folder, IconKey::NoExt] {
+            if self.loader.request(&key) {
+                self.pending += 1;
+            }
+        }
+        for p in sidebar {
+            self.for_item(p, true, false);
+        }
+    }
+
     /// Upload finished icons. Returns true while some are still loading.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         while let Ok((key, img)) = self.loader.rx.try_recv() {

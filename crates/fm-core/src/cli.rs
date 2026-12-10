@@ -23,6 +23,7 @@ pub enum Parsed {
 const THIS_PC: &str = "::{20d04fe0-3aea-1069-a2d8-08002b30309d}";
 pub const FLAG_NEW_WINDOW: &str = "--new-window";
 pub const FLAG_SET_DEFAULT: &str = "--set-default";
+pub const FLAG_RESET: &str = "--reset";
 pub const FLAG_UNSET_DEFAULT: &str = "--unset-default";
 
 pub fn parse(args: &[String]) -> Parsed {

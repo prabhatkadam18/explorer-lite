@@ -25,6 +25,7 @@ Settings, pinned folders and recents are stored in `%APPDATA%\ExplorerLite\setti
 - Real Windows shell icons (per file type; programs, shortcuts, drives and special folders get their own), loaded in the background
 - Tabs (middle-click a folder to open it in a new tab)
 - Sidebar: Home, Recent (optional), Pinned, standard folders, drives
+- Right-click menu in Explorer Lite's own style: a row of quick buttons (cut, copy, paste, rename, delete, properties), Explorer Lite's commands, then every command Windows offers for the items, with their icons and submenus (Open with, Send to, New, 7-Zip, Open in Terminal, ...). Windows carries those out exactly as Explorer would; cut, copy, paste, rename, delete and opening folders stay in Explorer Lite so undo and the tasks panel see them. Hold Shift for Windows' extra commands
 - Pin or unpin any folder from its right-click menu; reorder pins with Move up/down
 - Address bar: local paths, `%VAR%`, `~`, `\\server\share`, `smb://server/share/path`, `file:///` URLs, "This PC", "Home", "Recent"
 - View menu: show file extensions, show hidden items, show Recent, dark theme
@@ -47,6 +48,10 @@ View menu → **Default file manager** makes folders opened from the desktop, ot
 - Accepted arguments: a path, `/select,<file>`, `/e,<folder>`, `/root,<folder>`. Anything else (Control Panel pages, `shell:` locations, `::{...}` objects) is passed to Windows Explorer.
 - Still Windows Explorer: the taskbar and Start menu, the Recycle Bin and Control Panel views, and the Open/Save dialogs inside other programs.
 - Also still Windows Explorer: "Show in folder" from browsers and other programs, and anything that starts `explorer.exe` itself. Those ask Explorer directly and no registry setting redirects them.
+
+## Undo everything
+
+View → **Reset to Windows defaults…** undoes everything Explorer Lite has changed in Windows (it is the default file manager only if you turned that on), and optionally resets its own settings (pinned folders, recent items, view options). Your files are never touched. If the app will not start, run `explorer-lite.exe --reset` instead: it does the same, including the settings, and shows what it did.
 
 To undo by hand if the exe is gone:
 

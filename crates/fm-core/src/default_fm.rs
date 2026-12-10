@@ -21,7 +21,7 @@ use std::io;
 use std::path::Path;
 
 const VERB: &str = "ExplorerLite";
-const CLASSES: &str = r"Software\Classes";
+pub(crate) const CLASSES: &str = r"Software\Classes";
 const WIN_E_CLSID: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 const MARKER: &str = "CreatedByExplorerLite";
 const PREVIOUS: &str = "PreviousDefault";
@@ -53,7 +53,7 @@ fn is_registered_in(base: &str) -> bool {
     imp::get(&format!(r"{base}\Directory\shell"), "").as_deref() == Some(VERB)
 }
 
-fn register_in(base: &str, exe: &Path) -> io::Result<()> {
+pub(crate) fn register_in(base: &str, exe: &Path) -> io::Result<()> {
     let exe = exe.display().to_string();
     for class in ["Directory", "Drive"] {
         let shell = format!(r"{base}\{class}\shell");
@@ -91,7 +91,26 @@ fn register_in(base: &str, exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn unregister_in(base: &str) -> io::Result<()> {
+/// Any of our entries left under `base` (even from an older version, or
+/// half-removed): what a reset has to clean up.
+pub(crate) fn has_entries_in(base: &str) -> bool {
+    let ours = |key: String| imp::exists(&key) && imp::get(&key, MARKER).is_some();
+    is_registered_in(base)
+        || ["Directory", "Drive"].iter().any(|c| imp::exists(&format!(r"{base}\{c}\shell\{VERB}")))
+        || FOLDER_VERBS.iter().any(|v| ours(format!(r"{base}\Folder\shell\{v}")))
+        || ours(format!(r"{base}\CLSID\{WIN_E_CLSID}"))
+}
+
+pub(crate) fn notify_shell() {
+    imp::notify_shell();
+}
+
+#[cfg(test)]
+pub(crate) fn delete_scratch(base: &str) {
+    let _ = imp::delete_tree(base);
+}
+
+pub(crate) fn unregister_in(base: &str) -> io::Result<()> {
     for class in ["Directory", "Drive"] {
         let shell = format!(r"{base}\{class}\shell");
         let verb = format!(r"{shell}\{VERB}");

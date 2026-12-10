@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Textures kept before the least recently used are dropped.
-const MAX_TEXTURES: usize = 900;
+/// Thumbnail memory kept before the least recently used are dropped (bytes).
+/// By size, not count: big grid pictures are many times the size of small ones.
+const MAX_BYTES: usize = 128 * 1024 * 1024;
 
 struct Entry {
     tex: TextureHandle,
+    bytes: usize,
     /// File modified time when the thumbnail was made, to notice edits.
     modified: Option<SystemTime>,
     last_used: u64,
@@ -25,16 +27,21 @@ pub struct ThumbCache {
     /// Items with no image at all (unreadable): not asked for again.
     failed: HashSet<(PathBuf, u32)>,
     frame: u64,
+    /// Total size of the textures kept.
+    bytes: usize,
 }
 
 impl ThumbCache {
     pub fn new() -> ThumbCache {
         ThumbCache {
-            loader: ThumbLoader::new(3),
+            // Pictures are decoded by Windows, one per thread: use half the
+            // processor's threads, between 2 and 6, so the window stays smooth.
+            loader: ThumbLoader::new(std::thread::available_parallelism().map_or(3, |n| (n.get() / 2).clamp(2, 6))),
             textures: HashMap::new(),
             pending: HashMap::new(),
             failed: HashSet::new(),
             frame: 0,
+            bytes: 0,
         }
     }
 
@@ -52,19 +59,29 @@ impl ThumbCache {
                         ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba)
                     };
                     let name = format!("thumb:{}:{}", key.0.display(), key.1);
+                    let bytes = img.width * img.height * 4;
                     let tex = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
-                    self.textures.insert(key, Entry { tex, modified, last_used: self.frame });
+                    self.bytes += bytes;
+                    if let Some(old) = self.textures.insert(key, Entry { tex, bytes, modified, last_used: self.frame }) {
+                        self.bytes -= old.bytes;
+                    }
                 }
                 None => {
                     self.failed.insert(key);
                 }
             }
         }
-        if self.textures.len() > MAX_TEXTURES {
+        if self.bytes > MAX_BYTES {
+            // Drop the least recently shown until three quarters of the budget is left.
             let mut by_age: Vec<_> = self.textures.iter().map(|(k, e)| (e.last_used, k.clone())).collect();
             by_age.sort_by_key(|(used, _)| *used);
-            for (_, k) in by_age.into_iter().take(self.textures.len() - MAX_TEXTURES * 3 / 4) {
-                self.textures.remove(&k);
+            for (_, k) in by_age {
+                if self.bytes <= MAX_BYTES * 3 / 4 {
+                    break;
+                }
+                if let Some(e) = self.textures.remove(&k) {
+                    self.bytes -= e.bytes;
+                }
             }
         }
         !self.pending.is_empty()
@@ -100,6 +117,7 @@ impl ThumbCache {
     /// Forget everything (F5), so changed files are made again.
     pub fn clear(&mut self) {
         self.textures.clear();
+        self.bytes = 0;
         self.failed.clear();
     }
 }
