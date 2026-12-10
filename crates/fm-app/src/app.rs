@@ -11,7 +11,7 @@ use fm_core::entry::Entry as FsEntry;
 use fm_core::settings::{ViewMode, GRID_MAX, GRID_MIN};
 use crate::undo::{now_unix, RedoEntry, UndoEntry, UndoStack};
 use crate::widgets::{self, BarIcon, NavIcon};
-use crate::tab::{Location, Tab};
+use crate::tab::{ClosedTab, Location, Tab};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Key, Modifiers, Rect, Response, Sense, TextEdit, Ui,
 };
@@ -325,6 +325,9 @@ enum Action {
     Refresh,
     NewTab,
     CloseTab(usize),
+    CloseOtherTabs(usize),
+    /// Reopen a closed tab: None = the most recent, Some(k) = that one in the list.
+    ReopenTab(Option<usize>),
     SelectTab(usize),
     Copy,
     Cut,
@@ -374,6 +377,8 @@ pub struct App {
     /// Registered as the default file manager (cached; the registry is not read every frame).
     is_default: bool,
     thumbs: ThumbCache,
+    /// Recently closed tabs, newest last, for Ctrl+Shift+T.
+    closed_tabs: Vec<(usize, ClosedTab)>,
     /// Text or folder details for the item shown in the preview pane / quick look.
     preview: Option<(PathBuf, PreviewState)>,
     quick_look: bool,
@@ -431,6 +436,7 @@ impl App {
             ipc_rx,
             is_default: fm_core::default_fm::is_registered(),
             thumbs: ThumbCache::new(),
+            closed_tabs: Vec::new(),
             preview: None,
             quick_look: false,
             settings_dirty: false,
@@ -686,6 +692,15 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Keep a closed tab (and where it was) so Ctrl+Shift+T can bring it back.
+    fn remember_closed(&mut self, index: usize, tab: &Tab) {
+        const MAX_CLOSED: usize = 25;
+        self.closed_tabs.push((index, tab.snapshot()));
+        if self.closed_tabs.len() > MAX_CLOSED {
+            self.closed_tabs.remove(0);
+        }
+    }
+
     /// Number of tasks still working.
     fn running(&self) -> usize {
         self.jobs.iter().filter(|j| j.finished.is_none()).count()
@@ -788,10 +803,35 @@ impl App {
                 if self.tabs.len() == 1 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if i < self.tabs.len() {
-                    self.tabs.remove(i);
+                    let closed = self.tabs.remove(i);
+                    self.remember_closed(i, &closed);
                     if self.active >= self.tabs.len() || self.active > i {
                         self.active = self.active.saturating_sub(1);
                     }
+                }
+            }
+            Action::CloseOtherTabs(keep) => {
+                if keep < self.tabs.len() {
+                    let kept = self.tabs.remove(keep);
+                    // Remembered from the right, so reopening brings them back left to right.
+                    let others: Vec<Tab> = std::mem::take(&mut self.tabs);
+                    for (i, t) in others.iter().enumerate().rev() {
+                        let index = if i < keep { i } else { i + 1 };
+                        self.remember_closed(index, t);
+                    }
+                    self.tabs.push(kept);
+                    self.active = 0;
+                }
+            }
+            Action::ReopenTab(which) => {
+                let k = which.unwrap_or(self.closed_tabs.len().saturating_sub(1));
+                if k < self.closed_tabs.len() {
+                    let (index, closed) = self.closed_tabs.remove(k);
+                    let at = index.min(self.tabs.len());
+                    self.tabs.insert(at, Tab::reopen(closed, &self.settings));
+                    self.active = at;
+                } else {
+                    self.status = "No closed tabs to reopen".into();
                 }
             }
             Action::SelectTab(i) => self.active = i.min(self.tabs.len() - 1),
@@ -1200,6 +1240,10 @@ impl App {
             if i.consume_key(Modifiers::CTRL, Key::F) || i.consume_key(Modifiers::CTRL, Key::E) {
                 self.focus_filter = true;
             }
+            // Before Ctrl+T: that one also matches Ctrl+Shift+T.
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T) {
+                actions.push(Action::ReopenTab(None));
+            }
             if i.consume_key(Modifiers::CTRL, Key::T) {
                 actions.push(Action::NewTab);
             }
@@ -1399,6 +1443,14 @@ impl App {
         let active = self.active;
         let tabs = &self.tabs;
         let drag = &mut self.drag;
+        let has_closed = !self.closed_tabs.is_empty();
+        // (index in the list, title, address), for the + button's menu.
+        let closed: Vec<(usize, String, String)> = self
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .map(|(k, (_, c))| (k, c.loc.title(), c.loc.address()))
+            .collect();
         ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
             egui::ScrollArea::horizontal()
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -1436,12 +1488,49 @@ impl App {
                             } else if out.clicked {
                                 actions.push(Action::SelectTab(i));
                             }
+                            out.response.context_menu(|ui| {
+                                if ui.button("New tab").clicked() {
+                                    actions.push(Action::NewTab);
+                                    ui.close();
+                                }
+                                if ui.add_enabled(has_closed, egui::Button::new("Reopen closed tab")).clicked() {
+                                    actions.push(Action::ReopenTab(None));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Close tab").clicked() {
+                                    actions.push(Action::CloseTab(i));
+                                    ui.close();
+                                }
+                                if ui.add_enabled(n > 1, egui::Button::new("Close other tabs")).clicked() {
+                                    actions.push(Action::CloseOtherTabs(i));
+                                    ui.close();
+                                }
+                            });
                         }
-                        let plus = widgets::new_tab_button(ui).on_hover_text("New tab (Ctrl+T)");
+                        let plus_tip = if has_closed {
+                            "New tab (Ctrl+T)\nRight-click: recently closed tabs"
+                        } else {
+                            "New tab (Ctrl+T)"
+                        };
+                        let plus = widgets::new_tab_button(ui).on_hover_text(plus_tip);
                         interactive.push(plus.rect);
                         if plus.clicked() {
                             actions.push(Action::NewTab);
                         }
+                        plus.context_menu(|ui| {
+                            if closed.is_empty() {
+                                ui.weak("No recently closed tabs");
+                                return;
+                            }
+                            ui.label(egui::RichText::new("Recently closed").small().weak());
+                            for (k, title, address) in closed.iter().rev() {
+                                if ui.button(title).on_hover_text(address).clicked() {
+                                    actions.push(Action::ReopenTab(Some(*k)));
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
                 });
         });

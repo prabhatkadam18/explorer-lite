@@ -47,6 +47,14 @@ impl Location {
     }
 }
 
+/// A closed tab, kept so it can be reopened (Ctrl+Shift+T).
+#[derive(Clone, Debug)]
+pub struct ClosedTab {
+    pub loc: Location,
+    back: Vec<Location>,
+    fwd: Vec<Location>,
+}
+
 pub struct Tab {
     pub loc: Location,
     back: Vec<Location>,
@@ -100,6 +108,19 @@ impl Tab {
             per_row: 1,
         };
         t.load(settings, false);
+        t
+    }
+
+    /// What is needed to bring this tab back after it is closed.
+    pub fn snapshot(&self) -> ClosedTab {
+        ClosedTab { loc: self.loc.clone(), back: self.back.clone(), fwd: self.fwd.clone() }
+    }
+
+    /// Reopen a closed tab where it was, with its back and forward history.
+    pub fn reopen(closed: ClosedTab, settings: &Settings) -> Tab {
+        let mut t = Tab::new(closed.loc, settings);
+        t.back = closed.back;
+        t.fwd = closed.fwd;
         t
     }
 
@@ -329,5 +350,24 @@ impl Tab {
             .filter(|e| self.selected.contains(&e.path))
             .map(|e| e.path.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopened_tab_keeps_its_history() {
+        let settings = Settings::default();
+        let dir = std::env::temp_dir();
+        let mut t = Tab::new(Location::Home, &settings);
+        t.navigate(Location::Dir(dir.clone()), &settings);
+        t.navigate(Location::ThisPc, &settings);
+        t.go_back(&settings);
+        let closed = t.snapshot();
+        let r = Tab::reopen(closed, &settings);
+        assert_eq!(r.loc, Location::Dir(dir));
+        assert!(r.can_back() && r.can_forward());
     }
 }

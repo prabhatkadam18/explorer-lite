@@ -84,6 +84,8 @@ pub struct TabOutput {
     pub clicked: bool,
     pub close: bool,
     pub rect: Rect,
+    /// For the tab's right-click menu.
+    pub response: Response,
 }
 
 pub struct TabLook<'a> {
@@ -168,6 +170,7 @@ pub fn tab(ui: &mut Ui, id: egui::Id, width: f32, look: TabLook<'_>, active_fill
         clicked: resp.clicked() && !close,
         close: close || resp.middle_clicked(),
         rect,
+        response: resp,
     }
 }
 

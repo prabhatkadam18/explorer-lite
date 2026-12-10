@@ -64,6 +64,7 @@ reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}" 
 | Ctrl+L / Alt+D | Address bar |
 | Ctrl+F / Ctrl+E | Filter / search box |
 | Ctrl+T / Ctrl+W | New tab / close tab |
+| Ctrl+Shift+T | Reopen the last closed tab (right-click + for the list) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Alt+Left / Alt+Right / Backspace | Back / forward |
 | Alt+Up | Up one level |
