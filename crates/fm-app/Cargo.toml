@@ -1,0 +1,27 @@
+[package]
+name = "fm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "egui front end for Explorer Lite."
+
+[[bin]]
+name = "explorer-lite"
+path = "src/main.rs"
+
+[dependencies]
+fm-core = { path = "../fm-core" }
+# OpenGL (glow) instead of the default wgpu renderer: about half the memory.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+raw-window-handle = "0.6"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

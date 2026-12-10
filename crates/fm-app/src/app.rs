@@ -1,0 +1,2312 @@
+//! The egui front end. All file-system work goes through `fm_core`.
+
+use crate::icons::{self, IconCache};
+use crate::address_bar::{AddrOut, AddressBar};
+use crate::drag::{self, Drag};
+use crate::props_view::{PropsOut, PropsView};
+use crate::style;
+use crate::undo::{now_unix, RedoEntry, UndoEntry, UndoStack};
+use crate::widgets::{self, BarIcon, NavIcon};
+use crate::tab::{Location, Tab};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, FontId, Key, Modifiers, Rect, Response, Sense, TextEdit, Ui,
+};
+use fm_core::address::{self, Target};
+use fm_core::entry::{Entry, SortKey};
+use fm_core::ops::{self, Job, JobEvent};
+use fm_core::settings::Settings;
+use fm_core::{places, shell};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+const ROW_H: f32 = 26.0;
+
+/// What this app last put on the clipboard, to dim cut items.
+struct Clip {
+    paths: Vec<PathBuf>,
+    cut: bool,
+    /// Clipboard sequence number after we wrote it; None if only held in the app
+    /// (writing to the Windows clipboard failed).
+    seq: Option<u32>,
+}
+
+struct RunningJob {
+    job: Job,
+    done: usize,
+    total: usize,
+    current: String,
+    /// Which undo entry finishing this job adds.
+    record: Record,
+    origin: Origin,
+    /// Shown instead of the generic "Copying"/"Deleting" (undo and redo jobs).
+    label: Option<String>,
+    /// What the task is, for the tasks panel: "Copying 50 items to Documents".
+    title: String,
+    /// Files copied so far (inside folders too).
+    files: u64,
+    finished: Option<Finished>,
+}
+
+struct Finished {
+    errors: Vec<String>,
+    cancelled: bool,
+    /// egui time when it ended, to clear successful tasks after a moment.
+    at: f64,
+}
+
+/// Drag-box selection in the file list.
+struct Marquee {
+    start_x: f32,
+    /// Start height in list content (scroll-independent).
+    start_y: f32,
+    /// Selection to keep (Ctrl held when the box was started).
+    base: std::collections::HashSet<PathBuf>,
+}
+
+/// Rows (first, last) touched by a selection box between two heights in list
+/// content, for a list of `n` rows. None when the box is entirely outside the rows.
+fn rows_in_box(y0: f32, y1: f32, n: usize) -> Option<(usize, usize)> {
+    let (top, bottom) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    if n == 0 || bottom < 0.0 {
+        return None;
+    }
+    let first = (top.max(0.0) / ROW_H).floor() as usize;
+    if first >= n {
+        return None; // started and ended below the last row
+    }
+    let last = ((bottom / ROW_H).floor() as usize).min(n - 1);
+    Some((first, last))
+}
+
+fn count_items(n: usize) -> String {
+    format!("{n} item{}", if n == 1 { "" } else { "s" })
+}
+
+fn transfer_title(mv: bool, n: usize, dest: &Path) -> String {
+    format!("{} {} to {}", if mv { "Moving" } else { "Copying" }, count_items(n), fm_core::entry::display_name(dest))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Record {
+    None,
+    /// A copy or move started by `start_transfer`.
+    Transfer,
+    /// A move to exact paths (`start_restore`), recorded as a move.
+    Restore,
+    /// Deleted at this Unix time.
+    Delete(i64),
+}
+
+/// Who started a job; decides what happens to the redo history.
+enum Origin {
+    User,
+    Redo,
+    Undo(RedoSeed),
+}
+
+/// How to build the redo entry once an undo job has finished.
+enum RedoSeed {
+    Fixed(RedoEntry),
+    /// Undo of a move: redo moves each item from where undo put it back to where it was.
+    MoveBack,
+}
+
+impl RunningJob {
+    fn new(job: Job, total: usize, record: Record) -> RunningJob {
+        let title = format!("{} {}", job.kind.verb(), count_items(total));
+        RunningJob {
+            job,
+            done: 0,
+            total,
+            current: String::new(),
+            record,
+            origin: Origin::User,
+            label: None,
+            title,
+            files: 0,
+            finished: None,
+        }
+    }
+
+    fn titled(mut self, title: String) -> RunningJob {
+        self.title = title;
+        self
+    }
+
+    fn with(mut self, origin: Origin, label: String) -> RunningJob {
+        self.origin = origin;
+        self.title = label.clone();
+        self.label = Some(label);
+        self
+    }
+}
+
+/// Everything the UI can ask for. Collected while drawing, applied afterwards.
+enum Action {
+    Navigate(Location),
+    NavigateNewTab(Location),
+    Address(String),
+    Open(PathBuf, bool),
+    OpenWith(PathBuf),
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    NewTab,
+    CloseTab(usize),
+    SelectTab(usize),
+    Copy,
+    Cut,
+    Paste(Option<PathBuf>),
+    AskDelete,
+    StartRename,
+    CommitRename(PathBuf, String),
+    NewFolder,
+    Pin(PathBuf),
+    Unpin(PathBuf),
+    MovePin(PathBuf, isize),
+    CopyPath(Vec<PathBuf>),
+    CopyText(String),
+    Undo,
+    Redo,
+    Properties(Vec<PathBuf>),
+    PropertiesOfSelection,
+    Drop { paths: Vec<PathBuf>, dest: PathBuf, mv: bool },
+    Reveal(PathBuf),
+    RemoveRecent(PathBuf),
+    ClearRecents,
+    SetSort(SortKey),
+    RunSearch,
+    SettingsChanged,
+    SetDefault(bool),
+}
+
+pub struct App {
+    settings: Settings,
+    tabs: Vec<Tab>,
+    active: usize,
+    clipboard: Option<Clip>,
+    /// Tasks: running ones, and finished ones until they are cleared.
+    jobs: Vec<RunningJob>,
+    show_tasks: bool,
+    marquee: Option<Marquee>,
+    /// Floating windows shown last frame. Where one overlaps the tab strip,
+    /// clicks belong to it, not to the title bar.
+    overlay_rects: Vec<Rect>,
+    /// Requests from later launches (single instance).
+    ipc_rx: Option<Receiver<String>>,
+    /// Registered as the default file manager (cached; the registry is not read every frame).
+    is_default: bool,
+    status: String,
+    confirm_delete: Option<Vec<PathBuf>>,
+    /// The delete dialog is confirming an undo of a copy (on a network share).
+    confirm_for_undo: bool,
+    drives: Vec<Entry>,
+    drives_rx: Option<Receiver<Vec<Entry>>>,
+    known: Vec<(&'static str, PathBuf)>,
+    focus_address: bool,
+    focus_filter: bool,
+    last_title: String,
+    icons: IconCache,
+    /// Our window, as owner for clipboard writes.
+    hwnd: isize,
+    /// Tabs drawn in the title bar (native caption removed).
+    custom_frame: bool,
+    addr: AddressBar,
+    undo: UndoStack,
+    props: Option<PropsView>,
+    drag: Option<Drag>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, requests: Vec<fm_core::cli::Request>, single_instance: bool) -> App {
+        let settings = Settings::load();
+        let known = places::known_folders();
+        style::install_fonts(&cc.egui_ctx);
+        style::apply(&cc.egui_ctx, settings.dark_mode);
+        // Later launches send their requests here instead of opening a second window.
+        let ipc_rx = single_instance
+            .then(|| {
+                let (tx, rx) = channel();
+                let ctx = cc.egui_ctx.clone();
+                fm_core::single::listen(move |msg| {
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                })
+                .then_some(rx)
+            })
+            .flatten();
+        let hwnd = window_handle(cc);
+        let custom_frame = crate::chrome::install(hwnd, &cc.egui_ctx);
+        let mut app = App {
+            hwnd,
+            custom_frame,
+            addr: AddressBar::default(),
+            undo: UndoStack::default(),
+            props: None,
+            drag: None,
+            tabs: Vec::new(),
+            ipc_rx,
+            is_default: fm_core::default_fm::is_registered(),
+            settings,
+            active: 0,
+            clipboard: None,
+            jobs: Vec::new(),
+            show_tasks: true,
+            marquee: None,
+            overlay_rects: Vec::new(),
+            status: String::new(),
+            confirm_delete: None,
+            confirm_for_undo: false,
+            drives: Vec::new(),
+            drives_rx: None,
+            icons: IconCache::new(known.iter().map(|(_, p)| p.as_path())),
+            known,
+            focus_address: false,
+            focus_filter: false,
+            last_title: String::new(),
+        };
+        app.refresh_drives();
+        app.open_requests(requests);
+        if app.tabs.is_empty() {
+            app.tabs.push(Tab::new(Location::Home, &app.settings));
+        }
+        app.active = app.tabs.len() - 1;
+        app
+    }
+
+    fn refresh_drives(&mut self) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(places::drives());
+        });
+        self.drives_rx = Some(rx);
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            self.status = format!("Could not save settings: {e}");
+        }
+    }
+
+    // ---------------------------------------------------------------- polling
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.drives_rx {
+            if let Ok(d) = rx.try_recv() {
+                self.drives = d;
+                self.drives_rx = None;
+            }
+        }
+
+        let now = ctx.input(|i| i.time);
+        let mut finished = Vec::new();
+        for rj in &mut self.jobs {
+            if rj.finished.is_some() {
+                continue;
+            }
+            loop {
+                let ev = match rj.job.rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    // The worker died without reporting: do not leave the task spinning forever.
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => JobEvent::Finished {
+                        errors: vec!["the task stopped unexpectedly".into()],
+                        cancelled: false,
+                        done: Vec::new(),
+                    },
+                };
+                match ev {
+                    JobEvent::Progress { done, total, current } => {
+                        rj.done = done;
+                        rj.total = total;
+                        rj.current = current;
+                    }
+                    JobEvent::Current(c) => {
+                        rj.files += 1;
+                        rj.current = c;
+                    }
+                    JobEvent::Finished { errors, cancelled, done } => {
+                        let origin = std::mem::replace(&mut rj.origin, Origin::User);
+                        let status = if cancelled {
+                            format!("{}: cancelled", rj.title)
+                        } else if errors.is_empty() {
+                            format!("{}: done", rj.title)
+                        } else {
+                            let more = if errors.len() > 1 { format!(" (+{} more)", errors.len() - 1) } else { String::new() };
+                            format!("{}: finished with errors: {}{more}", rj.title, errors[0])
+                        };
+                        finished.push((rj.job.kind, done, rj.record, origin, cancelled, errors.is_empty(), status));
+                        rj.current.clear();
+                        rj.finished = Some(Finished { errors, cancelled, at: now });
+                        break;
+                    }
+                }
+            }
+        }
+        let any_finished = !finished.is_empty();
+        for (kind, done, record, origin, cancelled, clean, status) in finished {
+            let keep_redo = !matches!(origin, Origin::User);
+            if !done.is_empty() {
+                match (record, kind) {
+                    (Record::Transfer, ops::JobKind::Copy) => self.undo.push(UndoEntry::Copy { pairs: done.clone() }, keep_redo),
+                    (Record::Transfer, _) | (Record::Restore, _) => self.undo.push(UndoEntry::Move { pairs: done.clone() }, keep_redo),
+                    (Record::Delete(at), _) => self.undo.push(
+                        UndoEntry::Delete { paths: done.iter().map(|(p, _)| p.clone()).collect(), at },
+                        keep_redo,
+                    ),
+                    (Record::None, _) => {}
+                }
+            }
+            if let Origin::Undo(seed) = origin {
+                match seed {
+                    RedoSeed::Fixed(e) if !cancelled && clean => self.undo.push_redo(e),
+                    RedoSeed::MoveBack if !done.is_empty() => self.undo.push_redo(RedoEntry::Move {
+                        pairs: done.iter().map(|(was, restored)| (restored.clone(), was.clone())).collect(),
+                    }),
+                    _ => {}
+                }
+            }
+            self.status = status;
+        }
+        if any_finished {
+            self.refresh_all();
+        }
+        // Successful tasks clear themselves after a few seconds; failed or
+        // cancelled ones stay until dismissed, so the errors can be read.
+        const LINGER: f64 = 6.0;
+        self.jobs.retain(|j| !matches!(&j.finished, Some(f) if f.errors.is_empty() && !f.cancelled && now - f.at > LINGER));
+        if self.jobs.iter().any(|j| matches!(&j.finished, Some(f) if f.errors.is_empty() && !f.cancelled)) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        if let Some(Clip { seq: Some(seq), .. }) = &self.clipboard {
+            if *seq != fm_core::clipboard::sequence() {
+                self.clipboard = None; // replaced by another copy, here or in another app
+            }
+        }
+
+        let mut busy = self.running() > 0 || self.drives_rx.is_some();
+        busy |= self.icons.poll(ctx);
+        for t in &mut self.tabs {
+            t.poll();
+            busy |= t.is_busy();
+        }
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    /// Show what was asked for on the command line (ours or a later launch's):
+    /// each folder in a tab, reusing a tab that already shows it.
+    fn open_requests(&mut self, requests: Vec<fm_core::cli::Request>) {
+        use fm_core::cli::Request;
+        for r in requests {
+            let (text, select) = match r {
+                Request::Open(s) => (s, false),
+                Request::Select(s) => (s, true),
+            };
+            let (loc, select_path) = match address::parse(&text, None) {
+                Ok(Target::Home) => (Location::Home, None),
+                Ok(Target::ThisPc) => (Location::ThisPc, None),
+                Ok(Target::Recent) => (Location::Recent, None),
+                Ok(Target::Path(p)) if select => match p.parent() {
+                    Some(parent) => (Location::Dir(parent.to_path_buf()), Some(p)),
+                    None => (Location::Dir(p), None),
+                },
+                Ok(Target::Path(p)) if p.is_file() => {
+                    // Given a file: open it with its program, as Explorer would.
+                    if let Err(e) = shell::open(&p) {
+                        self.status = format!("{}: {e}", p.display());
+                    }
+                    continue;
+                }
+                Ok(Target::Path(p)) => (Location::Dir(p), None),
+                Err(e) => {
+                    self.status = e;
+                    continue;
+                }
+            };
+            self.remember(&loc);
+            let existing = self.tabs.iter().position(|t| match (&t.loc, &loc) {
+                (Location::Dir(a), Location::Dir(b)) => fm_core::same_path(a, b),
+                (a, b) => a == b,
+            });
+            let index = match existing {
+                Some(i) => i,
+                None => {
+                    self.tabs.push(Tab::new(loc, &self.settings));
+                    self.tabs.len() - 1
+                }
+            };
+            if let Some(p) = select_path {
+                self.tabs[index].select_after_load = Some(p);
+                self.tabs[index].load(&self.settings, false);
+            }
+            self.active = index;
+        }
+    }
+
+    /// Requests sent by later launches: open them and come to the front.
+    fn poll_ipc(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ipc_rx else { return };
+        let messages: Vec<String> = rx.try_iter().collect();
+        if messages.is_empty() {
+            return;
+        }
+        for m in messages {
+            let requests = fm_core::cli::decode(&m);
+            if requests.is_empty() {
+                // Started again with nothing to open: a fresh Home tab.
+                self.tabs.push(Tab::new(Location::Home, &self.settings));
+                self.active = self.tabs.len() - 1;
+            } else {
+                self.open_requests(requests);
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Number of tasks still working.
+    fn running(&self) -> usize {
+        self.jobs.iter().filter(|j| j.finished.is_none()).count()
+    }
+
+    fn start_job(&mut self, job: RunningJob) {
+        self.jobs.push(job);
+        self.show_tasks = true;
+    }
+
+    fn refresh_all(&mut self) {
+        for t in &mut self.tabs {
+            if !matches!(t.loc, Location::Search { .. }) {
+                t.load(&self.settings, true);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    fn apply(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        for a in actions {
+            self.apply_one(ctx, a);
+        }
+    }
+
+    fn apply_one(&mut self, ctx: &egui::Context, action: Action) {
+        let active = self.active;
+        match action {
+            Action::Navigate(loc) => {
+                self.remember(&loc);
+                let s = &self.settings;
+                self.tabs[active].navigate(loc, s);
+            }
+            Action::NavigateNewTab(loc) => {
+                self.remember(&loc);
+                self.tabs.push(Tab::new(loc, &self.settings));
+                self.active = self.tabs.len() - 1;
+            }
+            Action::Address(text) => {
+                let base = self.tabs[active].loc.dir().map(Path::to_path_buf);
+                match address::parse(&text, base.as_deref()) {
+                    Ok(Target::Home) => self.apply_one(ctx, Action::Navigate(Location::Home)),
+                    Ok(Target::ThisPc) => self.apply_one(ctx, Action::Navigate(Location::ThisPc)),
+                    Ok(Target::Recent) => self.apply_one(ctx, Action::Navigate(Location::Recent)),
+                    Ok(Target::Path(p)) => {
+                        if p.is_file() {
+                            self.apply_one(ctx, Action::Open(p, false));
+                            self.tabs[active].address = self.tabs[active].loc.address();
+                        } else {
+                            self.apply_one(ctx, Action::Navigate(Location::Dir(p)));
+                        }
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Action::Open(path, is_dir) => {
+                if is_dir {
+                    self.apply_one(ctx, Action::Navigate(Location::Dir(path)));
+                } else {
+                    match shell::open(&path) {
+                        Ok(()) => {
+                            self.settings.add_recent(&path);
+                            self.save_settings();
+                        }
+                        Err(e) => self.status = format!("{}: {e}", path.display()),
+                    }
+                }
+            }
+            Action::OpenWith(path) => {
+                if let Err(e) = shell::open_with(&path) {
+                    self.status = e.to_string();
+                }
+            }
+            Action::Back => {
+                let s = &self.settings;
+                self.tabs[active].go_back(s);
+            }
+            Action::Forward => {
+                let s = &self.settings;
+                self.tabs[active].go_forward(s);
+            }
+            Action::Up => {
+                let s = &self.settings;
+                self.tabs[active].go_up(s);
+            }
+            Action::Refresh => {
+                self.icons.refresh();
+                let s = &self.settings;
+                self.tabs[active].load(s, true);
+                self.refresh_drives();
+            }
+            Action::NewTab => {
+                self.tabs.push(Tab::new(Location::Home, &self.settings));
+                self.active = self.tabs.len() - 1;
+            }
+            Action::CloseTab(i) => {
+                if self.tabs.len() == 1 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if i < self.tabs.len() {
+                    self.tabs.remove(i);
+                    if self.active >= self.tabs.len() || self.active > i {
+                        self.active = self.active.saturating_sub(1);
+                    }
+                }
+            }
+            Action::SelectTab(i) => self.active = i.min(self.tabs.len() - 1),
+            Action::Copy | Action::Cut => {
+                let paths = self.tabs[active].selected_paths();
+                if !paths.is_empty() {
+                    let cut = matches!(action, Action::Cut);
+                    self.status = format!(
+                        "{} {} item{}",
+                        if cut { "Cut" } else { "Copied" },
+                        paths.len(),
+                        if paths.len() == 1 { "" } else { "s" }
+                    );
+                    let seq = match fm_core::clipboard::set_files(self.hwnd, &paths, cut) {
+                        Ok(()) => Some(fm_core::clipboard::sequence()),
+                        Err(e) => {
+                            self.status = format!("Windows clipboard unavailable ({e}); paste works only in this app");
+                            None
+                        }
+                    };
+                    self.clipboard = Some(Clip { paths, cut, seq });
+                }
+            }
+            Action::Paste(into) => {
+                let dest = into.or_else(|| self.tabs[active].loc.dir().map(Path::to_path_buf));
+                let Some(dest) = dest else {
+                    self.status = "Open a folder to paste into".into();
+                    return;
+                };
+                // Files copied or cut here or in Windows Explorer; else our in-app fallback.
+                let source = match fm_core::clipboard::get_files(self.hwnd) {
+                    Ok(Some((paths, cut))) if !paths.is_empty() => Some((paths, cut, true)),
+                    Ok(_) => self.clipboard.as_ref().filter(|c| c.seq.is_none()).map(|c| (c.paths.clone(), c.cut, false)),
+                    Err(e) => {
+                        self.status = format!("Could not read the clipboard: {e}");
+                        return;
+                    }
+                };
+                let Some((paths, cut, from_windows)) = source else {
+                    self.status = "Nothing to paste".into();
+                    return;
+                };
+                let (n, title) = (paths.len(), transfer_title(cut, paths.len(), &dest));
+                let job = ops::start_transfer(paths, dest, cut);
+                if cut {
+                    // A cut is pasted once, as in Explorer.
+                    self.clipboard = None;
+                    if from_windows {
+                        let _ = fm_core::clipboard::clear(self.hwnd);
+                    }
+                }
+                self.start_job(RunningJob::new(job, n, Record::Transfer).titled(title));
+            }
+            Action::AskDelete => {
+                let paths = self.tabs[active].selected_paths();
+                let deletable = !matches!(self.tabs[active].loc, Location::Home | Location::ThisPc | Location::Recent);
+                if !paths.is_empty() && deletable {
+                    self.confirm_delete = Some(paths);
+                } else if !deletable && !paths.is_empty() {
+                    self.status = "Open the item's folder to delete it".into();
+                }
+            }
+            Action::StartRename => {
+                let t = &mut self.tabs[active];
+                if t.loc.dir().is_none() && !matches!(t.loc, Location::Search { .. }) {
+                    return;
+                }
+                if let Some(p) = t.selected_paths().into_iter().next() {
+                    if let Some(e) = t.entries.iter().find(|e| e.path == p) {
+                        let shown = e.display(self.settings.show_extensions).to_string();
+                        t.renaming = Some((p, shown, true));
+                    }
+                }
+            }
+            Action::CommitRename(path, typed) => {
+                let t = &mut self.tabs[active];
+                t.renaming = None;
+                let Some(e) = t.entries.iter().find(|e| e.path == path) else { return };
+                // With extensions hidden the user edited only the stem: keep the extension.
+                let new_name = match (self.settings.show_extensions, e.extension()) {
+                    (false, Some(ext)) => format!("{}.{ext}", typed.trim()),
+                    _ => typed.trim().to_string(),
+                };
+                if new_name == e.name {
+                    return;
+                }
+                match ops::rename(&path, &new_name) {
+                    Ok(newp) => {
+                        // Naming a folder right after creating it is one step to undo, not two.
+                        match self.undo.peek_mut() {
+                            Some(UndoEntry::NewFolder { path: created }) if *created == path => *created = newp.clone(),
+                            _ => self.undo.push(UndoEntry::Rename { from: path.clone(), to: newp.clone() }, false),
+                        }
+                        if self.settings.is_pinned(&path) {
+                            self.settings.unpin(&path);
+                            self.settings.pin(&newp);
+                            self.save_settings();
+                        }
+                        let t = &mut self.tabs[active];
+                        t.select_after_load = Some(newp);
+                        self.refresh_all();
+                    }
+                    Err(e) => self.status = format!("Rename failed: {e}"),
+                }
+            }
+            Action::NewFolder => {
+                let Some(dir) = self.tabs[active].loc.dir().map(Path::to_path_buf) else {
+                    self.status = "Open a folder first".into();
+                    return;
+                };
+                match ops::new_folder(&dir) {
+                    Ok(p) => {
+                        self.undo.push(UndoEntry::NewFolder { path: p.clone() }, false);
+                        let t = &mut self.tabs[active];
+                        t.select_after_load = Some(p);
+                        t.rename_after_load = true;
+                        t.load(&self.settings, false);
+                    }
+                    Err(e) => self.status = format!("Could not create folder: {e}"),
+                }
+            }
+            Action::Pin(p) => {
+                self.settings.pin(&p);
+                self.save_settings();
+                self.refresh_home();
+            }
+            Action::Unpin(p) => {
+                self.settings.unpin(&p);
+                self.save_settings();
+                self.refresh_home();
+            }
+            Action::MovePin(p, d) => {
+                self.settings.move_pin(&p, d);
+                self.save_settings();
+                self.refresh_home();
+            }
+            Action::CopyPath(paths) => {
+                let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
+                ctx.copy_text(text);
+                self.status = "Path copied".into();
+            }
+            Action::Undo => self.do_undo(false),
+            Action::Redo => self.do_redo(),
+            Action::Properties(paths) => {
+                if !paths.is_empty() {
+                    self.props = Some(PropsView::new(paths));
+                }
+            }
+            Action::PropertiesOfSelection => {
+                let t = &self.tabs[active];
+                let mut paths = t.selected_paths();
+                if paths.is_empty() {
+                    if let Some(d) = t.loc.dir() {
+                        paths.push(d.to_path_buf());
+                    }
+                }
+                if !paths.is_empty() {
+                    self.props = Some(PropsView::new(paths));
+                }
+            }
+            Action::Drop { paths, dest, mv } => {
+                if !paths.is_empty() {
+                    let (total, title) = (paths.len(), transfer_title(mv, paths.len(), &dest));
+                    self.start_job(RunningJob::new(ops::start_transfer(paths, dest, mv), total, Record::Transfer).titled(title));
+                }
+            }
+            Action::CopyText(text) => {
+                ctx.copy_text(text);
+                self.status = "Address copied".into();
+            }
+            Action::Reveal(p) => {
+                if let Err(e) = shell::reveal_in_explorer(&p) {
+                    self.status = e.to_string();
+                }
+            }
+            Action::RemoveRecent(p) => {
+                self.settings.remove_recent(&p);
+                self.save_settings();
+                self.refresh_home();
+            }
+            Action::ClearRecents => {
+                self.settings.recents.clear();
+                self.save_settings();
+                self.refresh_home();
+            }
+            Action::SetSort(k) => self.tabs[active].set_sort(k),
+            Action::RunSearch => {
+                let t = &self.tabs[active];
+                let query = t.filter.trim().to_string();
+                let root = match &t.loc {
+                    Location::Dir(p) => Some(p.clone()),
+                    Location::Search { root, .. } => Some(root.clone()),
+                    _ => None,
+                };
+                match root {
+                    Some(root) if !query.is_empty() => {
+                        let s = &self.settings;
+                        let t = &mut self.tabs[active];
+                        let filter = t.filter.clone();
+                        t.navigate(Location::Search { root, query }, s);
+                        t.filter = filter;
+                    }
+                    Some(_) => {}
+                    None => self.status = "Open a folder to search in it".into(),
+                }
+            }
+            Action::SetDefault(on) => {
+                let result = if on {
+                    std::env::current_exe().and_then(|exe| fm_core::default_fm::register(&exe))
+                } else {
+                    fm_core::default_fm::unregister()
+                };
+                self.is_default = fm_core::default_fm::is_registered();
+                self.status = match result {
+                    Ok(()) if on => "Explorer Lite is now the default file manager".into(),
+                    Ok(()) => "Windows Explorer is the default file manager again".into(),
+                    Err(e) => format!("Could not change the default file manager: {e}"),
+                };
+            }
+            Action::SettingsChanged => {
+                self.save_settings();
+                style::apply(ctx, self.settings.dark_mode);
+                if !self.settings.show_recents && matches!(self.tabs[active].loc, Location::Recent) {
+                    let s = &self.settings;
+                    self.tabs[active].navigate(Location::Home, s);
+                }
+                self.refresh_all();
+            }
+        }
+    }
+
+    /// Track folders opened, so Recent has something to show.
+    fn remember(&mut self, loc: &Location) {
+        if let Location::Dir(p) = loc {
+            self.settings.add_recent(p);
+            self.save_settings();
+        }
+    }
+
+    fn refresh_home(&mut self) {
+        for t in &mut self.tabs {
+            if matches!(t.loc, Location::Home | Location::Recent) {
+                t.load(&self.settings, true);
+            }
+        }
+    }
+
+    /// Undo the last operation. `confirmed` is set once the user has accepted
+    /// the network-share warning.
+    fn do_undo(&mut self, confirmed: bool) {
+        if self.running() > 0 {
+            self.status = "Wait for the running tasks to finish first".into();
+            return;
+        }
+        // Undoing a copy deletes the copies. On a network share there is usually
+        // no Recycle Bin, so ask first, exactly as Delete does.
+        if let Some(UndoEntry::Copy { pairs }) = self.undo.peek() {
+            if !confirmed && pairs.iter().any(|(_, c)| fm_core::is_network_path(c)) {
+                self.confirm_delete = Some(pairs.iter().map(|(_, c)| c.clone()).collect());
+                self.confirm_for_undo = true;
+                return;
+            }
+        }
+        let Some(entry) = self.undo.pop() else {
+            self.status = "Nothing to undo".into();
+            return;
+        };
+        let label = entry.describe();
+        match entry {
+            UndoEntry::Copy { pairs } => {
+                // To the Recycle Bin, so even undoing a copy can be reversed.
+                let created: Vec<PathBuf> = pairs.iter().map(|(_, c)| c.clone()).collect();
+                let dest_dir = created.first().and_then(|c| c.parent()).map(Path::to_path_buf).unwrap_or_default();
+                let redo = RedoEntry::Copy { sources: pairs.into_iter().map(|(s, _)| s).collect(), dest_dir };
+                let n = created.len();
+                self.start_job(RunningJob::new(ops::start_delete(created), n, Record::None).with(Origin::Undo(RedoSeed::Fixed(redo)), label));
+            }
+            UndoEntry::Move { pairs } => {
+                let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(orig, now)| (now, orig)).collect();
+                let n = back.len();
+                self.start_job(RunningJob::new(ops::start_restore(back), n, Record::None).with(Origin::Undo(RedoSeed::MoveBack), label));
+            }
+            UndoEntry::Delete { paths, at } => {
+                let n = paths.len();
+                let redo = RedoEntry::Delete { paths: paths.clone() };
+                self.start_job(
+                    RunningJob::new(ops::start_restore_from_trash(paths, at), n, Record::None)
+                        .with(Origin::Undo(RedoSeed::Fixed(redo)), label),
+                );
+            }
+            UndoEntry::Rename { from, to } => {
+                let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match ops::rename(&to, &name) {
+                    Ok(p) => {
+                        self.undo.push_redo(RedoEntry::Rename { from: p.clone(), to });
+                        self.tabs[self.active].select_after_load = Some(p);
+                        self.status = format!("{label}: done");
+                        self.refresh_all();
+                    }
+                    Err(e) => self.status = format!("{label} failed: {e}"),
+                }
+            }
+            UndoEntry::NewFolder { path } => match std::fs::remove_dir(&path) {
+                // remove_dir only removes an empty folder, so nothing put in it since can be lost.
+                Ok(()) => {
+                    self.undo.push_redo(RedoEntry::NewFolder { path });
+                    self.status = format!("{label}: done");
+                    self.refresh_all();
+                }
+                Err(_) => self.status = format!("\"{}\" is no longer empty (or is gone), so it was kept", fm_core::entry::display_name(&path)),
+            },
+        }
+    }
+
+    fn do_redo(&mut self) {
+        if self.running() > 0 {
+            self.status = "Wait for the running tasks to finish first".into();
+            return;
+        }
+        let Some(entry) = self.undo.pop_redo() else {
+            self.status = "Nothing to redo".into();
+            return;
+        };
+        let label = entry.describe();
+        match entry {
+            RedoEntry::Copy { sources, dest_dir } => {
+                let n = sources.len();
+                self.start_job(RunningJob::new(ops::start_transfer(sources, dest_dir, false), n, Record::Transfer).with(Origin::Redo, label));
+            }
+            RedoEntry::Move { pairs } => {
+                let n = pairs.len();
+                self.start_job(RunningJob::new(ops::start_restore(pairs), n, Record::Restore).with(Origin::Redo, label));
+            }
+            RedoEntry::Delete { paths } => {
+                if paths.iter().any(|p| fm_core::is_network_path(p)) {
+                    // May be permanent there: go through the normal confirmation.
+                    self.confirm_delete = Some(paths);
+                    self.confirm_for_undo = false;
+                } else {
+                    let n = paths.len();
+                    self.start_job(RunningJob::new(ops::start_delete(paths), n, Record::Delete(now_unix())).with(Origin::Redo, label));
+                }
+            }
+            RedoEntry::Rename { from, to } => {
+                let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match ops::rename(&from, &name) {
+                    Ok(p) => {
+                        self.undo.push(UndoEntry::Rename { from, to: p.clone() }, true);
+                        self.tabs[self.active].select_after_load = Some(p);
+                        self.status = format!("{label}: done");
+                        self.refresh_all();
+                    }
+                    Err(e) => self.status = format!("{label} failed: {e}"),
+                }
+            }
+            RedoEntry::NewFolder { path } => match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    self.undo.push(UndoEntry::NewFolder { path: path.clone() }, true);
+                    self.tabs[self.active].select_after_load = Some(path);
+                    self.status = format!("{label}: done");
+                    self.refresh_all();
+                }
+                Err(e) => self.status = format!("{label} failed: {e}"),
+            },
+        }
+    }
+
+    fn do_delete(&mut self, paths: Vec<PathBuf>) {
+        let total = paths.len();
+        self.start_job(RunningJob::new(ops::start_delete(paths), total, Record::Delete(now_unix())));
+    }
+
+    // ---------------------------------------------------------------- keyboard
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let typing = ctx.egui_wants_keyboard_input();
+        // While renaming or with Properties open, keys must not act on the list behind.
+        let renaming = self.tabs[self.active].renaming.is_some() || self.props.is_some();
+        ctx.input_mut(|i| {
+            // Work in text boxes too.
+            if i.consume_key(Modifiers::CTRL, Key::L) || i.consume_key(Modifiers::ALT, Key::D) {
+                self.focus_address = true;
+            }
+            if i.consume_key(Modifiers::CTRL, Key::F) || i.consume_key(Modifiers::CTRL, Key::E) {
+                self.focus_filter = true;
+            }
+            if i.consume_key(Modifiers::CTRL, Key::T) {
+                actions.push(Action::NewTab);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::W) {
+                actions.push(Action::CloseTab(self.active));
+            }
+            // The more specific shortcut first: Ctrl+Tab also matches Ctrl+Shift+Tab.
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                actions.push(Action::SelectTab((self.active + self.tabs.len() - 1) % self.tabs.len()));
+            }
+            if i.consume_key(Modifiers::CTRL, Key::Tab) {
+                actions.push(Action::SelectTab((self.active + 1) % self.tabs.len()));
+            }
+            if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
+                actions.push(Action::Back);
+            }
+            if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
+                actions.push(Action::Forward);
+            }
+            if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                actions.push(Action::Up);
+            }
+            if i.consume_key(Modifiers::NONE, Key::F5) {
+                actions.push(Action::Refresh);
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::N) {
+                actions.push(Action::NewFolder);
+            }
+            if typing || renaming {
+                return;
+            }
+            // List-only keys.
+            if i.consume_key(Modifiers::NONE, Key::Backspace) {
+                actions.push(Action::Back);
+            }
+            if i.consume_key(Modifiers::NONE, Key::Delete) {
+                actions.push(Action::AskDelete);
+            }
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z) || i.consume_key(Modifiers::CTRL, Key::Y) {
+                actions.push(Action::Redo);
+            }
+            if i.consume_key(Modifiers::CTRL, Key::Z) {
+                actions.push(Action::Undo);
+            }
+            if i.consume_key(Modifiers::ALT, Key::Enter) {
+                actions.push(Action::PropertiesOfSelection);
+            }
+            if i.consume_key(Modifiers::NONE, Key::F2) {
+                actions.push(Action::StartRename);
+            }
+            // egui turns Ctrl+C/X/V into clipboard events; some builds also send the key.
+            // Take either, once.
+            let (mut copy, mut cut, mut paste) = (false, false, false);
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => copy = true,
+                    egui::Event::Cut => cut = true,
+                    egui::Event::Paste(_) => paste = true,
+                    _ => {}
+                }
+            }
+            copy |= i.consume_key(Modifiers::CTRL, Key::C);
+            cut |= i.consume_key(Modifiers::CTRL, Key::X);
+            paste |= i.consume_key(Modifiers::CTRL, Key::V);
+            if copy {
+                actions.push(Action::Copy);
+            }
+            if cut {
+                actions.push(Action::Cut);
+            }
+            if paste {
+                actions.push(Action::Paste(None));
+            }
+        });
+        if typing || renaming {
+            return;
+        }
+        self.list_keys(ctx, actions);
+    }
+
+    /// Arrow keys, Enter, Ctrl+A in the file list.
+    fn list_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let show_hidden = self.settings.show_hidden;
+        let t = &mut self.tabs[self.active];
+        let visible = t.visible(show_hidden);
+        if visible.is_empty() {
+            return;
+        }
+        let (down, up, home, end, enter, all, shift) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowDown) || i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp) || i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::Home),
+                i.consume_key(Modifiers::NONE, Key::End),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::CTRL, Key::A),
+                i.modifiers.shift,
+            )
+        });
+        if all {
+            t.selected = visible.iter().map(|&i| t.entries[i].path.clone()).collect();
+        }
+        if enter {
+            let sel = t.selected_paths();
+            if let [p] = sel.as_slice() {
+                if let Some(e) = t.entries.iter().find(|e| &e.path == p) {
+                    actions.push(Action::Open(e.path.clone(), e.is_dir));
+                }
+            }
+        }
+        let current = t
+            .anchor
+            .filter(|&a| a < visible.len() && t.selected.contains(&t.entries[visible[a]].path))
+            .or_else(|| visible.iter().position(|&i| t.selected.contains(&t.entries[i].path)));
+        let target = if down {
+            Some(current.map_or(0, |c| (c + 1).min(visible.len() - 1)))
+        } else if up {
+            Some(current.map_or(0, |c| c.saturating_sub(1)))
+        } else if home {
+            Some(0)
+        } else if end {
+            Some(visible.len() - 1)
+        } else {
+            None
+        };
+        if let Some(row) = target {
+            if shift {
+                let from = current.unwrap_or(row);
+                let (a, b) = if from <= row { (from, row) } else { (row, from) };
+                for r in a..=b {
+                    t.selected.insert(t.entries[visible[r]].path.clone());
+                }
+            } else {
+                t.selected.clear();
+                t.selected.insert(t.entries[visible[row]].path.clone());
+            }
+            t.anchor = Some(row);
+            t.scroll_to = Some(t.entries[visible[row]].path.clone());
+        }
+    }
+
+    // ---------------------------------------------------------------- panels
+
+    fn tab_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let dark = ui.visuals().dark_mode;
+        let active_fill = ui.visuals().panel_fill;
+        let strip_fill = style::tab_strip_fill(dark);
+        let custom = self.custom_frame;
+        const TOP_PAD: f32 = 6.0;
+        const BUTTON_W: f32 = 46.0;
+        let strip_h = TOP_PAD + widgets::TAB_H;
+        ui.set_min_height(strip_h);
+        let full = Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), strip_h));
+        // Leave room on the right for the window buttons and a bit of empty
+        // strip to drag the window by, like Firefox.
+        let reserved = if custom { BUTTON_W * 3.0 + 40.0 } else { 6.0 };
+        let tabs_rect = Rect::from_min_max(
+            pos2(full.left() + 6.0, full.top() + TOP_PAD),
+            pos2(full.right() - reserved, full.bottom()),
+        );
+        let mut interactive: Vec<Rect> = Vec::new();
+
+        let n = self.tabs.len();
+        let spacing = 2.0;
+        let room = tabs_rect.width() - widgets::TAB_H - 4.0;
+        let width = ((room - spacing * n as f32) / n as f32).clamp(72.0, 220.0);
+        let icons = &mut self.icons;
+        let active = self.active;
+        let tabs = &self.tabs;
+        let drag = &mut self.drag;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
+            egui::ScrollArea::horizontal()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        for (i, t) in tabs.iter().enumerate() {
+                            let (icon, glyph) = match &t.loc {
+                                Location::Dir(p) => (icons.for_item(p, true, p.parent().is_none()), "📁"),
+                                Location::Home => (None, "🏠"),
+                                Location::ThisPc => (None, "💻"),
+                                Location::Recent => (None, "🕓"),
+                                Location::Search { .. } => (None, "🔍"),
+                            };
+                            let title = t.loc.title();
+                            let tooltip = t.loc.address();
+                            let look = widgets::TabLook {
+                                title: &title,
+                                tooltip: &tooltip,
+                                icon,
+                                glyph,
+                                active: i == active,
+                                divider: i != active && i + 1 != active && i + 1 < n,
+                            };
+                            let out = widgets::tab(ui, ui.scope_id().with(("tab", i)), width, look, active_fill, strip_fill);
+                            if let Location::Dir(p) = &t.loc {
+                                drag::target(drag, ui, out.rect, p, &title);
+                            }
+                            if drag::spring_tab(drag, ui, out.rect, i, i == active) {
+                                actions.push(Action::SelectTab(i));
+                            }
+                            interactive.push(out.rect);
+                            if out.close {
+                                actions.push(Action::CloseTab(i));
+                            } else if out.clicked {
+                                actions.push(Action::SelectTab(i));
+                            }
+                        }
+                        let plus = widgets::new_tab_button(ui).on_hover_text("New tab (Ctrl+T)");
+                        interactive.push(plus.rect);
+                        if plus.clicked() {
+                            actions.push(Action::NewTab);
+                        }
+                    });
+                });
+        });
+
+        if !custom {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let bh = 32.0_f32.min(strip_h);
+        let close_r = Rect::from_min_size(pos2(full.right() - BUTTON_W, full.top()), vec2(BUTTON_W, bh));
+        let max_r = close_r.translate(vec2(-BUTTON_W, 0.0));
+        let min_r = max_r.translate(vec2(-BUTTON_W, 0.0));
+
+        let min = ui.interact(min_r, ui.scope_id().with("win-min"), Sense::click());
+        widgets::paint_window_button(ui, min_r, widgets::WindowButton::Minimize, min.hovered(), min.is_pointer_button_down_on());
+        if min.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        // Windows handles the mouse over this one (for the snap layouts flyout).
+        let (hover, pressed) = crate::chrome::max_button_state();
+        let kind = if maximized { widgets::WindowButton::Restore } else { widgets::WindowButton::Maximize };
+        widgets::paint_window_button(ui, max_r, kind, hover, pressed);
+        let close = ui.interact(close_r, ui.scope_id().with("win-close"), Sense::click());
+        widgets::paint_window_button(ui, close_r, widgets::WindowButton::Close, close.hovered(), close.is_pointer_button_down_on());
+        if close.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        interactive.push(min_r);
+        interactive.push(close_r);
+
+        interactive.extend(self.overlay_rects.iter().copied());
+
+        // Tell the window procedure where the caption and buttons are.
+        let ppp = ctx.pixels_per_point();
+        let px = |r: Rect| -> crate::chrome::PxRect {
+            [
+                (r.left() * ppp).round() as i32,
+                (r.top() * ppp).round() as i32,
+                (r.right() * ppp).round() as i32,
+                (r.bottom() * ppp).round() as i32,
+            ]
+        };
+        crate::chrome::set_layout(crate::chrome::Layout {
+            strip: px(full),
+            interactive: interactive.into_iter().map(|r| px(r.intersect(full))).collect(),
+            max_button: px(max_r),
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = &mut self.tabs[self.active];
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let can_up = !matches!(t.loc, Location::Home);
+            let buttons = [
+                (NavIcon::Back, t.can_back(), "Back (Alt+Left)", Action::Back),
+                (NavIcon::Forward, t.can_forward(), "Forward (Alt+Right)", Action::Forward),
+                (NavIcon::Up, can_up, "Up (Alt+Up)", Action::Up),
+                (NavIcon::Refresh, true, "Refresh (F5)", Action::Refresh),
+            ];
+            for (icon, enabled, tip, action) in buttons {
+                if widgets::nav_button(ui, icon, enabled).on_hover_text(tip).clicked() {
+                    actions.push(action);
+                }
+            }
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(4.0);
+
+            let filter_w = 220.0;
+            let addr_w = (ui.available_width() - filter_w - 16.0).max(120.0);
+            if std::mem::take(&mut self.focus_address) {
+                self.addr.start_editing();
+            }
+            let mut out = Vec::new();
+            self.addr.show(
+                ui,
+                addr_w,
+                &t.loc,
+                &mut t.address,
+                &self.drives,
+                self.settings.show_hidden,
+                &mut self.icons,
+                &mut out,
+            );
+            for o in out {
+                actions.push(match o {
+                    AddrOut::Navigate(l) => Action::Navigate(l),
+                    AddrOut::NewTab(l) => Action::NavigateNewTab(l),
+                    AddrOut::Typed(s) => Action::Address(s),
+                    AddrOut::Copy(s) => Action::CopyText(s),
+                });
+            }
+
+            let hint = if t.loc.dir().is_some() || matches!(t.loc, Location::Search { .. }) {
+                "Filter · Enter searches subfolders"
+            } else {
+                "Filter"
+            };
+            let f = ui.add(TextEdit::singleline(&mut t.filter).desired_width(filter_w).hint_text(hint));
+            if std::mem::take(&mut self.focus_filter) {
+                f.request_focus();
+            }
+            if f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                actions.push(Action::RunSearch);
+            }
+        });
+    }
+
+    fn command_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let t = &self.tabs[self.active];
+        let in_dir = t.loc.dir().is_some();
+        let has_sel = !t.selected.is_empty();
+        let real_items = has_sel && !matches!(t.loc, Location::Home | Location::ThisPc | Location::Recent);
+        let can_paste = in_dir && (fm_core::clipboard::has_files() || self.clipboard.is_some());
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::bar_button(ui, BarIcon::NewFolder, in_dir).on_hover_text("New folder (Ctrl+Shift+N)").on_disabled_hover_text("New folder (Ctrl+Shift+N)").clicked() {
+                actions.push(Action::NewFolder);
+            }
+            ui.separator();
+            if widgets::bar_button(ui, BarIcon::Cut, has_sel).on_hover_text("Cut (Ctrl+X)").on_disabled_hover_text("Cut (Ctrl+X)").clicked() {
+                actions.push(Action::Cut);
+            }
+            if widgets::bar_button(ui, BarIcon::Copy, has_sel).on_hover_text("Copy (Ctrl+C)").on_disabled_hover_text("Copy (Ctrl+C)").clicked() {
+                actions.push(Action::Copy);
+            }
+            if widgets::bar_button(ui, BarIcon::Paste, can_paste).on_hover_text("Paste (Ctrl+V)").on_disabled_hover_text("Paste (Ctrl+V)").clicked() {
+                actions.push(Action::Paste(None));
+            }
+            if widgets::bar_button(ui, BarIcon::Rename, real_items).on_hover_text("Rename (F2)").on_disabled_hover_text("Rename (F2)").clicked() {
+                actions.push(Action::StartRename);
+            }
+            if widgets::bar_button(ui, BarIcon::Delete, real_items).on_hover_text("Delete (Del)").on_disabled_hover_text("Delete (Del)").clicked() {
+                actions.push(Action::AskDelete);
+            }
+            ui.separator();
+            let undo_tip = self.undo.peek().map(|e| format!("{} (Ctrl+Z)", e.describe()));
+            let can_undo = undo_tip.is_some() && self.running() == 0;
+            if widgets::bar_button(ui, BarIcon::Undo, can_undo)
+                .on_hover_text(undo_tip.unwrap_or_else(|| "Nothing to undo".into()))
+                .on_disabled_hover_text("Undo (Ctrl+Z): nothing to undo")
+                .clicked()
+            {
+                actions.push(Action::Undo);
+            }
+            let redo_tip = self.undo.peek_redo().map(|e| format!("{} (Ctrl+Y)", e.describe()));
+            let can_redo = redo_tip.is_some() && self.running() == 0;
+            if widgets::bar_button(ui, BarIcon::Redo, can_redo)
+                .on_hover_text(redo_tip.unwrap_or_default())
+                .on_disabled_hover_text("Redo (Ctrl+Y): nothing to redo")
+                .clicked()
+            {
+                actions.push(Action::Redo);
+            }
+            if widgets::bar_button(ui, BarIcon::Properties, has_sel).on_hover_text("Properties (Alt+Enter)").on_disabled_hover_text("Properties (Alt+Enter)").clicked() {
+                actions.push(Action::PropertiesOfSelection);
+            }
+            ui.separator();
+            let view_resp = widgets::bar_button(ui, BarIcon::View, true);
+            egui::Popup::menu(&view_resp).show(|ui| {
+                changed |= ui.checkbox(&mut self.settings.show_extensions, "File name extensions").changed();
+                changed |= ui.checkbox(&mut self.settings.show_hidden, "Hidden items").changed();
+                changed |= ui.checkbox(&mut self.settings.show_recents, "Show Recent").changed();
+                ui.separator();
+                changed |= ui.checkbox(&mut self.settings.dark_mode, "Dark theme").changed();
+                ui.separator();
+                let mut is_default = self.is_default;
+                if ui
+                    .checkbox(&mut is_default, "Default file manager")
+                    .on_hover_text("Open folders from the desktop, other programs and Win+E in Explorer Lite.\nFor your user account only; untick to go back to Windows Explorer.")
+                    .changed()
+                {
+                    actions.push(Action::SetDefault(is_default));
+                }
+            });
+            view_resp.on_hover_text("View options");
+        });
+        if changed {
+            actions.push(Action::SettingsChanged);
+        }
+    }
+
+    /// One row per task: what it is, how far along, and a way to stop or dismiss it.
+    fn tasks_panel(&mut self, ui: &mut Ui) {
+        let mut dismiss: Option<usize> = None;
+        let mut clear_finished = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Tasks").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Hide").clicked() {
+                    self.show_tasks = false;
+                }
+                let any_done = self.jobs.iter().any(|j| j.finished.is_some());
+                if ui.add_enabled(any_done, egui::Button::new("Clear finished").small()).clicked() {
+                    clear_finished = true;
+                }
+            });
+        });
+        egui::ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (i, rj) in self.jobs.iter().enumerate() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(&rj.title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match &rj.finished {
+                            None => {
+                                // Recycle Bin jobs run as one step and cannot be stopped part-way.
+                                if rj.job.can_cancel {
+                                    if ui.small_button("Cancel").clicked() {
+                                        rj.job.cancel();
+                                    }
+                                }
+                                let n = if rj.total > 0 { format!("{} of {}", (rj.done + 1).min(rj.total), rj.total) } else { String::new() };
+                                let files = if rj.files > 0 { format!("  ·  {} files copied", rj.files) } else { String::new() };
+                                ui.weak(format!("{n}{files}"));
+                            }
+                            Some(f) => {
+                                if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                                    dismiss = Some(i);
+                                }
+                                if f.cancelled {
+                                    ui.weak("Cancelled");
+                                } else if f.errors.is_empty() {
+                                    ui.colored_label(Color32::from_rgb(16, 137, 62), "Done");
+                                } else {
+                                    let n = f.errors.len();
+                                    let shown: Vec<&str> = f.errors.iter().take(12).map(String::as_str).collect();
+                                    let more = if n > 12 { format!("\n… and {} more", n - 12) } else { String::new() };
+                                    ui.colored_label(ui.visuals().error_fg_color, format!("{n} error{}", if n == 1 { "" } else { "s" }))
+                                        .on_hover_text(format!("{}{more}", shown.join("\n")));
+                                }
+                            }
+                        }
+                    });
+                });
+                match &rj.finished {
+                    None => {
+                        // By top-level items. A single big folder has no meaningful
+                        // fraction, so that case shows activity instead of a false percentage.
+                        let bar = if rj.total > 1 {
+                            egui::ProgressBar::new(rj.done as f32 / rj.total as f32)
+                        } else {
+                            egui::ProgressBar::new(1.0).animate(true)
+                        };
+                        ui.add(bar.desired_height(6.0).desired_width(ui.available_width()));
+                        if !rj.current.is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(&rj.current).small().weak()).truncate());
+                        }
+                    }
+                    Some(f) => {
+                        if let Some(first) = f.errors.first() {
+                            ui.add(egui::Label::new(egui::RichText::new(first).small().color(ui.visuals().error_fg_color)).truncate());
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(i) = dismiss {
+            self.jobs.remove(i);
+        }
+        if clear_finished {
+            self.jobs.retain(|j| j.finished.is_none());
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let show_hidden = self.settings.show_hidden;
+        let t = &self.tabs[self.active];
+        let shown = t.visible(show_hidden).len();
+        ui.horizontal(|ui| {
+            ui.label(format!("{shown} item{}", if shown == 1 { "" } else { "s" }));
+            if !t.selected.is_empty() {
+                let bytes: u64 = t
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_dir && t.selected.contains(&e.path))
+                    .map(|e| e.size)
+                    .sum();
+                let size = if bytes > 0 { format!(" · {}", human_size(bytes)) } else { String::new() };
+                ui.label(format!("{} selected{size}", t.selected.len()));
+            }
+            if let Some(n) = &t.search_note {
+                ui.separator();
+                ui.label(n);
+            }
+            if let Some(clip) = &self.clipboard {
+                ui.separator();
+                ui.label(format!("{} on clipboard ({})", clip.paths.len(), if clip.cut { "cut" } else { "copy" }));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.jobs.is_empty() {
+                    let running = self.jobs.iter().filter(|j| j.finished.is_none()).count();
+                    let text = if running > 0 {
+                        format!("⏳ {running} task{} running", if running == 1 { "" } else { "s" })
+                    } else {
+                        format!("Tasks ({})", self.jobs.len())
+                    };
+                    if ui.selectable_label(self.show_tasks, text).on_hover_text("Show or hide the tasks panel").clicked() {
+                        self.show_tasks = !self.show_tasks;
+                    }
+                    if running > 0 {
+                        ui.spinner();
+                    }
+                }
+                if !self.status.is_empty() {
+                    ui.add(egui::Label::new(&self.status).truncate());
+                }
+            });
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let cur = self.tabs[self.active].loc.clone();
+        let icons = &mut self.icons;
+        let drag = &mut self.drag;
+        let is_dir = |p: &Path| matches!(&cur, Location::Dir(d) if fm_core::same_path(d, p));
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if nav_row(ui, None, "🏠", "Home", cur == Location::Home).clicked() {
+                actions.push(Action::Navigate(Location::Home));
+            }
+            if self.settings.show_recents {
+                let r = nav_row(ui, None, "🕓", "Recent", cur == Location::Recent);
+                if r.clicked() {
+                    actions.push(Action::Navigate(Location::Recent));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Clear recent items").clicked() {
+                        actions.push(Action::ClearRecents);
+                        ui.close();
+                    }
+                });
+            }
+
+            if !self.settings.pinned.is_empty() {
+                section(ui, "Pinned");
+                let n = self.settings.pinned.len();
+                for (i, p) in self.settings.pinned.iter().enumerate() {
+                    let name = fm_core::entry::display_name(p);
+                    let r = nav_row(ui, icons.for_item(p, true, false), "📁", &name, is_dir(p)).on_hover_text(p.display().to_string());
+                    drag::target(drag, ui, r.rect, p, &name);
+                    if r.clicked() {
+                        actions.push(Action::Navigate(Location::Dir(p.clone())));
+                    }
+                    if r.middle_clicked() {
+                        actions.push(Action::NavigateNewTab(Location::Dir(p.clone())));
+                    }
+                    r.context_menu(|ui| {
+                        if ui.button("Open in new tab").clicked() {
+                            actions.push(Action::NavigateNewTab(Location::Dir(p.clone())));
+                            ui.close();
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
+                            actions.push(Action::MovePin(p.clone(), -1));
+                            ui.close();
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("Move down")).clicked() {
+                            actions.push(Action::MovePin(p.clone(), 1));
+                            ui.close();
+                        }
+                        if ui.button("Unpin").clicked() {
+                            actions.push(Action::Unpin(p.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+            }
+
+            section(ui, "Folders");
+            for (name, p) in &self.known {
+                let r = nav_row(ui, icons.for_item(p, true, false), "📁", name, is_dir(p)).on_hover_text(p.display().to_string());
+                drag::target(drag, ui, r.rect, p, name);
+                if r.clicked() {
+                    actions.push(Action::Navigate(Location::Dir(p.clone())));
+                }
+                if r.middle_clicked() {
+                    actions.push(Action::NavigateNewTab(Location::Dir(p.clone())));
+                }
+                let pinned = self.settings.is_pinned(p);
+                r.context_menu(|ui| {
+                    if ui.button("Open in new tab").clicked() {
+                        actions.push(Action::NavigateNewTab(Location::Dir(p.clone())));
+                        ui.close();
+                    }
+                    if !pinned && ui.button("Pin to sidebar").clicked() {
+                        actions.push(Action::Pin(p.clone()));
+                        ui.close();
+                    }
+                });
+            }
+
+            section(ui, "This PC");
+            if nav_row(ui, None, "💻", "This PC", cur == Location::ThisPc).clicked() {
+                actions.push(Action::Navigate(Location::ThisPc));
+            }
+            for d in &self.drives {
+                let r = nav_row(ui, icons.for_item(&d.path, true, true), "🖴", &d.name, is_dir(&d.path));
+                drag::target(drag, ui, r.rect, &d.path, &d.name);
+                if r.clicked() {
+                    actions.push(Action::Navigate(Location::Dir(d.path.clone())));
+                }
+                if r.middle_clicked() {
+                    actions.push(Action::NavigateNewTab(Location::Dir(d.path.clone())));
+                }
+            }
+        });
+    }
+
+    fn file_list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let settings = &self.settings;
+        let icons = &mut self.icons;
+        let drag = &mut self.drag;
+        let marquee = &mut self.marquee;
+        let has_clip = fm_core::clipboard::has_files() || self.clipboard.is_some();
+        let cut_paths: Vec<PathBuf> = match &self.clipboard {
+            Some(c) if c.cut => c.paths.clone(),
+            _ => Vec::new(),
+        };
+        let t = &mut self.tabs[self.active];
+        let visible = t.visible(settings.show_hidden);
+        let virtual_loc = matches!(t.loc, Location::Home | Location::ThisPc | Location::Recent);
+        let in_dir = t.loc.dir().is_some();
+
+        if let Some(err) = &t.error {
+            ui.add_space(12.0);
+            ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {err}"));
+            if fm_core::is_network_path(Path::new(&t.loc.address())) {
+                ui.label("Check that the server is reachable and that you have signed in to it. To sign in, open the share once in Windows Explorer and save the credentials.");
+            }
+            return;
+        }
+
+        // Column layout.
+        let full = ui.available_rect_before_wrap();
+        let w = full.width();
+        let (date_w, type_w, size_w) = if w > 760.0 {
+            (150.0, 130.0, 90.0)
+        } else if w > 520.0 {
+            (140.0, 0.0, 80.0)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let name_w = w - date_w - type_w - size_w;
+        let cols = Columns { name_w, date_w, type_w, size_w };
+
+        // Header.
+        let (hdr, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+        let headers = [
+            (SortKey::Name, "Name", hdr.left(), name_w),
+            (SortKey::Modified, "Date modified", hdr.left() + name_w, date_w),
+            (SortKey::Type, "Type", hdr.left() + name_w + date_w, type_w),
+            (SortKey::Size, "Size", hdr.left() + name_w + date_w + type_w, size_w),
+        ];
+        let sortable = !matches!(t.loc, Location::Home | Location::Recent);
+        for (key, label, x, cw) in headers {
+            if cw <= 0.0 {
+                continue;
+            }
+            let r = Rect::from_min_size(pos2(x, hdr.top()), vec2(cw, hdr.height()));
+            let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click());
+            if resp.hovered() && sortable {
+                ui.painter().rect_filled(r, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let arrow = if sortable && t.sort == key { if t.ascending { " ▲" } else { " ▼" } } else { "" };
+            ui.painter().with_clip_rect(r).text(
+                pos2(r.left() + if key == SortKey::Name { 30.0 } else { 6.0 }, r.center().y),
+                Align2::LEFT_CENTER,
+                format!("{label}{arrow}"),
+                FontId::proportional(13.0),
+                ui.visuals().weak_text_color(),
+            );
+            if resp.clicked() && sortable {
+                actions.push(Action::SetSort(key));
+            }
+        }
+        ui.painter().hline(
+            hdr.x_range(),
+            hdr.bottom(),
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
+
+        if visible.is_empty() {
+            ui.add_space(20.0);
+            let msg = if t.is_busy() {
+                "Loading…"
+            } else if !t.filter.trim().is_empty() {
+                "No items match the filter."
+            } else if matches!(t.loc, Location::Search { .. }) {
+                "No results."
+            } else {
+                "This folder is empty."
+            };
+            ui.vertical_centered(|ui| ui.weak(msg));
+        }
+
+        // Clicks on empty space: registered first, so rows (added later) take priority.
+        let list_rect = ui.available_rect_before_wrap();
+        let bg = ui.interact(list_rect, ui.scope_id().with("list-bg"), Sense::click_and_drag());
+        // Dragging from empty space draws a selection box.
+        let mut start_marquee = bg.drag_started_by(egui::PointerButton::Primary);
+        if bg.clicked() {
+            t.selected.clear();
+            t.anchor = None;
+        }
+        bg.context_menu(|ui| {
+            if ui.add_enabled(in_dir, egui::Button::new("New folder")).clicked() {
+                actions.push(Action::NewFolder);
+                ui.close();
+            }
+            if ui.add_enabled(in_dir && has_clip, egui::Button::new("Paste")).clicked() {
+                actions.push(Action::Paste(None));
+                ui.close();
+            }
+            if ui.button("Refresh").clicked() {
+                actions.push(Action::Refresh);
+                ui.close();
+            }
+            if let Some(d) = t.loc.dir() {
+                ui.separator();
+                if !settings.is_pinned(d) && ui.button("Pin this folder").clicked() {
+                    actions.push(Action::Pin(d.to_path_buf()));
+                    ui.close();
+                }
+                if ui.button("Copy path").clicked() {
+                    actions.push(Action::CopyPath(vec![d.to_path_buf()]));
+                    ui.close();
+                }
+                if ui.button("Open in Windows Explorer").clicked() {
+                    if let Err(e) = shell::open_in_explorer(d) {
+                        eprintln!("{e}");
+                    }
+                    ui.close();
+                }
+                if ui.button("Properties").clicked() {
+                    actions.push(Action::Properties(vec![d.to_path_buf()]));
+                    ui.close();
+                }
+            }
+        });
+
+        // Keep the keyboard-selected row in view.
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let target_row = t
+            .scroll_to
+            .take()
+            .and_then(|p| visible.iter().position(|&i| t.entries[i].path == p));
+        if let Some(row) = target_row {
+            let y = row as f32 * ROW_H;
+            let mut off = t.scroll_offset;
+            if y < off {
+                off = y;
+            } else if y + ROW_H > off + t.view_height {
+                off = y + ROW_H - t.view_height;
+            }
+            scroll = scroll.vertical_scroll_offset(off.max(0.0));
+        }
+
+        // Selection box in progress: select the rows it covers, and scroll when
+        // the pointer goes past the top or bottom of the list.
+        let mut marquee_rect = None;
+        if let Some(m) = marquee.as_ref() {
+            let (down, pos, esc) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.key_pressed(Key::Escape)));
+            match pos {
+                Some(pos) if down && !esc => {
+                    let mut off = t.scroll_offset;
+                    let max_off = (visible.len() as f32 * ROW_H - t.view_height).max(0.0);
+                    if pos.y < list_rect.top() {
+                        off -= ((list_rect.top() - pos.y) * 0.5).clamp(4.0, 40.0);
+                    } else if pos.y > list_rect.bottom() {
+                        off += ((pos.y - list_rect.bottom()) * 0.5).clamp(4.0, 40.0);
+                    }
+                    let off = off.clamp(0.0, max_off);
+                    if off != t.scroll_offset {
+                        scroll = scroll.vertical_scroll_offset(off);
+                    }
+                    let y_in_view = pos.y.clamp(list_rect.top(), list_rect.bottom());
+                    let cur_y = y_in_view - list_rect.top() + off;
+                    let mut sel = m.base.clone();
+                    if let Some((first, last)) = rows_in_box(m.start_y, cur_y, visible.len()) {
+                        for &idx in &visible[first..=last] {
+                            sel.insert(t.entries[idx].path.clone());
+                        }
+                    }
+                    t.selected = sel;
+                    t.anchor = None;
+                    marquee_rect = Some(Rect::from_two_pos(
+                        pos2(m.start_x, list_rect.top() + m.start_y - off),
+                        pos2(pos.x.clamp(list_rect.left(), list_rect.right()), y_in_view),
+                    ));
+                    ui.ctx().request_repaint();
+                }
+                _ => *marquee = None,
+            }
+        }
+
+        let modifiers = ui.input(|i| i.modifiers);
+        let show_ext = settings.show_extensions;
+        let press_x = ui.input(|i| i.pointer.press_origin()).map(|p| p.x);
+        let Tab { entries, selected, anchor, renaming, .. } = t;
+        // Rows have no gap. show_rows sizes the list from the spacing of this
+        // ui, so it has to be zero here too, or the list gets taller than its
+        // rows (4 px per row of blank space at the bottom).
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let out = scroll.show_rows(ui, ROW_H, visible.len(), |ui, range| {
+            for vi in range {
+                let e = &entries[visible[vi]];
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+                let is_sel = selected.contains(&e.path);
+
+                // A drag that starts on an item's icon or name (or anywhere on a
+                // selected row) drags files; one that starts on the blank part of
+                // a row draws a selection box. Left button only: a right-click
+                // that moves a little must not move files.
+                let drag_started = resp.drag_started_by(egui::PointerButton::Primary) && renaming.is_none();
+                let on_name = drag_started && {
+                    let text_w = ui
+                        .painter()
+                        .layout_no_wrap(e.display(show_ext).to_string(), FontId::proportional(14.0), Color32::WHITE)
+                        .size()
+                        .x;
+                    let name_right = rect.left() + (30.0 + text_w + 8.0).min(cols.name_w);
+                    press_x.is_some_and(|x| x <= name_right)
+                };
+                if drag_started && !(is_sel || on_name) {
+                    start_marquee = true;
+                }
+                if drag_started && (is_sel || on_name) && !e.is_drive {
+                    let paths: Vec<PathBuf> = if is_sel {
+                        entries.iter().filter(|x| selected.contains(&x.path)).map(|x| x.path.clone()).collect()
+                    } else {
+                        selected.clear();
+                        selected.insert(e.path.clone());
+                        vec![e.path.clone()]
+                    };
+                    let icon = icons.for_item(&e.path, e.is_dir, e.is_drive);
+                    *drag = Some(Drag { paths, icon, is_dir: e.is_dir, hover_tab: None, over_tab: false, target: None });
+                }
+                let is_cut = cut_paths.iter().any(|p| p == &e.path);
+
+                // Selection.
+                if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
+                    if modifiers.command && resp.clicked() {
+                        if !selected.remove(&e.path) {
+                            selected.insert(e.path.clone());
+                        }
+                        *anchor = Some(vi);
+                    } else if modifiers.shift && resp.clicked() {
+                        let from = anchor.unwrap_or(vi);
+                        let (a, b) = if from <= vi { (from, vi) } else { (vi, from) };
+                        selected.clear();
+                        for r in a..=b {
+                            selected.insert(entries[visible[r]].path.clone());
+                        }
+                    } else {
+                        selected.clear();
+                        selected.insert(e.path.clone());
+                        *anchor = Some(vi);
+                    }
+                }
+                if resp.double_clicked() {
+                    actions.push(Action::Open(e.path.clone(), e.is_dir));
+                }
+                if resp.middle_clicked() && e.is_dir {
+                    actions.push(Action::NavigateNewTab(Location::Dir(e.path.clone())));
+                }
+
+                let icon = icons.for_item(&e.path, e.is_dir, e.is_drive);
+                if e.is_dir {
+                    drag::target(drag, ui, rect, &e.path, &e.name);
+                }
+                paint_row(ui, rect, e, icon, &cols, is_sel || selected.contains(&e.path), resp.hovered(), is_cut, settings.show_extensions);
+
+                // Inline rename.
+                if let Some((rp, buf, needs_focus)) = renaming.as_mut() {
+                    if rp == &e.path {
+                        let r = Rect::from_min_max(
+                            pos2(rect.left() + 28.0, rect.top() + 1.0),
+                            pos2(rect.left() + cols.name_w - 8.0, rect.bottom() - 1.0),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                        let te = child.add(TextEdit::singleline(buf).desired_width(r.width()));
+                        if *needs_focus {
+                            te.request_focus();
+                            *needs_focus = false;
+                        } else if te.lost_focus() {
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                *renaming = None;
+                            } else {
+                                actions.push(Action::CommitRename(e.path.clone(), buf.clone()));
+                            }
+                        }
+                    }
+                }
+
+                resp.context_menu(|ui| {
+                    if ui.button("Open").clicked() {
+                        actions.push(Action::Open(e.path.clone(), e.is_dir));
+                        ui.close();
+                    }
+                    if e.is_dir {
+                        if ui.button("Open in new tab").clicked() {
+                            actions.push(Action::NavigateNewTab(Location::Dir(e.path.clone())));
+                            ui.close();
+                        }
+                        if settings.is_pinned(&e.path) {
+                            if ui.button("Unpin from sidebar").clicked() {
+                                actions.push(Action::Unpin(e.path.clone()));
+                                ui.close();
+                            }
+                        } else if ui.button("Pin to sidebar").clicked() {
+                            actions.push(Action::Pin(e.path.clone()));
+                            ui.close();
+                        }
+                    } else if ui.button("Open with…").clicked() {
+                        actions.push(Action::OpenWith(e.path.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if !virtual_loc {
+                        if ui.button("Cut").clicked() {
+                            actions.push(Action::Cut);
+                            ui.close();
+                        }
+                    }
+                    if ui.button("Copy").clicked() {
+                        actions.push(Action::Copy);
+                        ui.close();
+                    }
+                    if e.is_dir && has_clip && ui.button("Paste into folder").clicked() {
+                        actions.push(Action::Paste(Some(e.path.clone())));
+                        ui.close();
+                    }
+                    if !virtual_loc {
+                        ui.separator();
+                        if ui.button("Rename").clicked() {
+                            actions.push(Action::StartRename);
+                            ui.close();
+                        }
+                        if ui.button("Delete").clicked() {
+                            actions.push(Action::AskDelete);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Copy path").clicked() {
+                        let paths: Vec<PathBuf> = entries
+                            .iter()
+                            .filter(|x| selected.contains(&x.path))
+                            .map(|x| x.path.clone())
+                            .collect();
+                        actions.push(Action::CopyPath(paths));
+                        ui.close();
+                    }
+                    if ui.button("Show in Windows Explorer").clicked() {
+                        actions.push(Action::Reveal(e.path.clone()));
+                        ui.close();
+                    }
+                    if virtual_loc && settings.recents.iter().any(|p| p == &e.path) && ui.button("Remove from Recent").clicked() {
+                        actions.push(Action::RemoveRecent(e.path.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Properties").clicked() {
+                        actions.push(Action::PropertiesOfSelection);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(r) = marquee_rect {
+            let p = ui.painter_at(list_rect);
+            let c = ui.visuals().hyperlink_color;
+            p.rect_filled(r, 0.0, c.gamma_multiply(0.18));
+            p.rect_stroke(r, 0.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Inside);
+        }
+        if start_marquee && marquee.is_none() && drag.is_none() {
+            if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+                let keep = modifiers.command || modifiers.shift;
+                if !keep {
+                    t.selected.clear();
+                }
+                *marquee = Some(Marquee {
+                    start_x: o.x.clamp(list_rect.left(), list_rect.right()),
+                    start_y: o.y - list_rect.top() + out.state.clamped_offset().y,
+                    base: if keep { t.selected.clone() } else { Default::default() },
+                });
+            }
+        }
+        // Not over a folder row: the drop goes into the open folder itself
+        // (for example after switching tabs mid-drag).
+        if let Location::Dir(p) = &t.loc {
+            drag::target_area(drag, ui, list_rect, p);
+        }
+        t.scroll_offset = out.state.clamped_offset().y;
+        t.view_height = out.inner_rect.height();
+    }
+
+    /// Drop on release (moves; Ctrl = copy), cancel on Esc, else show where it goes.
+    fn finish_drag(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(d) = &self.drag else { return };
+        let (released, esc, copy, lost) = ctx.input(|i| {
+            (
+                i.pointer.primary_released(),
+                i.key_pressed(Key::Escape),
+                i.modifiers.command,
+                // The button came up somewhere we could not see (another window
+                // took focus mid-drag): never drop in that case, just stop.
+                !i.focused || !i.pointer.primary_down(),
+            )
+        });
+        if esc || (lost && !released) {
+            self.drag = None;
+            return;
+        }
+        if released {
+            let d = self.drag.take().expect("checked above");
+            if let Some((dest, _)) = d.target {
+                actions.push(Action::Drop { paths: d.paths, dest, mv: !copy });
+            }
+            return;
+        }
+        drag::overlay(ctx, d);
+        if !d.over_tab {
+            if let Some(d) = &mut self.drag {
+                d.hover_tab = None; // left the tab before the delay ran out
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Files dragged in from Windows Explorer or the desktop: copied into the open folder.
+    fn external_drop(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let (hovering, dropped): (bool, Vec<PathBuf>) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect(),
+            )
+        });
+        let dest = self.tabs[self.active].loc.dir().map(Path::to_path_buf);
+        if hovering {
+            let text = match &dest {
+                Some(d) => format!("Drop to copy into {}", fm_core::entry::display_name(d)),
+                None => "Open a folder to drop files into it".into(),
+            };
+            egui::Area::new(egui::Id::unique("external-drop"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(egui::RichText::new(text).size(16.0)));
+                });
+        }
+        if !dropped.is_empty() {
+            match dest {
+                Some(dest) => actions.push(Action::Drop { paths: dropped, dest, mv: false }),
+                None => self.status = "Open a folder to drop files into it".into(),
+            }
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(paths) = self.confirm_delete.clone() else { return };
+        let network = paths.iter().any(|p| fm_core::is_network_path(p));
+        let for_undo = self.confirm_for_undo;
+        let mut decision = None;
+        egui::Window::new(if for_undo { "Undo copy" } else { "Delete" })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let what = if paths.len() == 1 {
+                    format!("\"{}\"", fm_core::entry::display_name(&paths[0]))
+                } else {
+                    format!("these {} items", paths.len())
+                };
+                if for_undo {
+                    ui.label(format!("Undo the copy by deleting {what}?"));
+                } else {
+                    ui.label(format!("Move {what} to the Recycle Bin?"));
+                }
+                if network {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Items on a network share usually cannot go to the Recycle Bin and may be deleted permanently.",
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        decision = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        decision = Some(false);
+                    }
+                });
+            });
+        match decision {
+            Some(true) => {
+                self.confirm_delete = None;
+                self.confirm_for_undo = false;
+                if for_undo {
+                    self.do_undo(true);
+                } else {
+                    self.do_delete(paths);
+                }
+            }
+            Some(false) => {
+                // Cancelling keeps the undo entry, so it can still be undone later.
+                self.confirm_delete = None;
+                self.confirm_for_undo = false;
+            }
+            None => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    /// Runs even while the window is minimized, so a folder opened from
+    /// elsewhere can bring it back.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_ipc(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        let mut actions = Vec::new();
+        // Esc belongs to whatever is in progress; only otherwise does it close Properties.
+        let esc_taken = self.drag.is_some()
+            || self.confirm_delete.is_some()
+            || self.addr.editing
+            || self.tabs[self.active].renaming.is_some()
+            || ctx.egui_wants_keyboard_input();
+        if self.confirm_delete.is_none() {
+            self.shortcuts(&ctx, &mut actions);
+        }
+
+        if let Some(d) = &mut self.drag {
+            d.target = None; // set again by whatever is under the pointer this frame
+            d.over_tab = false;
+        }
+
+        let strip = style::tab_strip_fill(ui.visuals().dark_mode);
+        egui::Panel::top("tabs")
+            .frame(egui::Frame::new().fill(strip))
+            .show(ui, |ui| self.tab_bar(ui, &mut actions));
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(2.0);
+            self.toolbar(ui, &mut actions);
+            self.command_bar(ui, &mut actions);
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.show_tasks && !self.jobs.is_empty() {
+            egui::Panel::bottom("tasks").show(ui, |ui| {
+                ui.add_space(2.0);
+                self.tasks_panel(ui);
+                ui.add_space(2.0);
+            });
+        }
+        egui::Panel::left("sidebar")
+            .resizable(true)
+            .default_size(210.0)
+            .size_range(140.0..=400.0)
+            .show(ui, |ui| self.sidebar(ui, &mut actions));
+        egui::CentralPanel::default().show(ui, |ui| self.file_list(ui, &mut actions));
+        self.delete_dialog(&ctx);
+        self.finish_drag(&ctx, &mut actions);
+        self.external_drop(&ctx, &mut actions);
+
+        self.overlay_rects.clear();
+        if let Some(pv) = &mut self.props {
+            if pv.poll() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            let mut area = ctx.content_rect();
+            area.min.y += 40.0; // below the tab strip
+            let (out, rect) = pv.show(&ctx, &mut self.icons, area);
+            self.overlay_rects.extend(rect);
+            match out {
+                PropsOut::None => {
+                    if !esc_taken && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        self.props = None;
+                    }
+                }
+                PropsOut::Close => self.props = None,
+                PropsOut::WindowsProperties(p) => {
+                    if let Err(e) = shell::show_properties(&p, self.hwnd) {
+                        self.status = format!("Could not open Windows Properties: {e}");
+                    }
+                }
+            }
+        }
+
+        let title = format!("{} - Explorer Lite", self.tabs[self.active].loc.title());
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        if !actions.is_empty() {
+            self.apply(&ctx, actions);
+            ctx.request_repaint();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drawing helpers
+
+struct Columns {
+    name_w: f32,
+    date_w: f32,
+    type_w: f32,
+    size_w: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_row(ui: &Ui, rect: Rect, e: &Entry, icon: Option<egui::TextureId>, c: &Columns, selected: bool, hovered: bool, cut: bool, show_ext: bool) {
+    let v = ui.visuals();
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect.shrink2(vec2(2.0, 1.0)), 4.0, v.selection.bg_fill);
+    } else if hovered {
+        painter.rect_filled(rect.shrink2(vec2(2.0, 1.0)), 4.0, v.widgets.hovered.weak_bg_fill);
+    }
+    let mut color = v.text_color();
+    if e.hidden || cut {
+        color = color.gamma_multiply(0.55);
+    }
+    let weak = v.weak_text_color();
+    let font = FontId::proportional(14.0);
+    let small = FontId::proportional(13.0);
+    let y = rect.center().y;
+
+    let glyph_color = if e.is_dir { Color32::from_rgb(230, 180, 60) } else { v.text_color() };
+    icons::draw(
+        &painter,
+        pos2(rect.left() + 8.0, y),
+        icon,
+        style::icon_for(e.is_dir, e.is_drive, e.extension()),
+        glyph_color,
+        e.hidden || cut,
+    );
+
+    let name_rect = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(rect.left() + c.name_w - 8.0, rect.bottom()));
+    let name = if e.is_drive { format!("{} Drive", e.name) } else { e.display(show_ext).to_string() };
+    ui.painter_at(name_rect).text(pos2(name_rect.left(), y), Align2::LEFT_CENTER, name, font, color);
+
+    let mut x = rect.left() + c.name_w;
+    if c.date_w > 0.0 {
+        if let Some(m) = e.modified {
+            let dt: chrono::DateTime<chrono::Local> = m.into();
+            painter.text(pos2(x + 6.0, y), Align2::LEFT_CENTER, dt.format("%m/%d/%Y %I:%M %p").to_string(), small.clone(), weak);
+        }
+        x += c.date_w;
+    }
+    if c.type_w > 0.0 {
+        let r = Rect::from_min_max(pos2(x, rect.top()), pos2(x + c.type_w - 6.0, rect.bottom()));
+        ui.painter_at(r).text(pos2(x + 6.0, y), Align2::LEFT_CENTER, e.type_label(), small.clone(), weak);
+        x += c.type_w;
+    }
+    if c.size_w > 0.0 && !e.is_dir {
+        painter.text(pos2(x + c.size_w - 10.0, y), Align2::RIGHT_CENTER, human_size(e.size), small, weak);
+    }
+}
+
+/// A full-width clickable sidebar row.
+fn nav_row(ui: &mut Ui, icon: Option<egui::TextureId>, glyph: &str, label: &str, selected: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let v = ui.visuals();
+    if selected {
+        ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
+    }
+    let y = rect.center().y;
+    let glyph_color = if glyph == "📁" { Color32::from_rgb(230, 180, 60) } else { v.text_color() };
+    icons::draw(ui.painter(), pos2(rect.left() + 8.0, y), icon, glyph, glyph_color, false);
+    let text_rect = Rect::from_min_max(pos2(rect.left() + 32.0, rect.top()), pos2(rect.right() - 4.0, rect.bottom()));
+    ui.painter_at(text_rect).text(pos2(text_rect.left(), y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), v.text_color());
+    resp
+}
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(title).small().strong().color(ui.visuals().weak_text_color()));
+    ui.add_space(2.0);
+}
+
+pub(crate) fn human_size(b: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    if b < 1024 {
+        return format!("{b} bytes");
+    }
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v < 10.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
+}
+
+/// The native window handle, for clipboard ownership. 0 if unavailable.
+fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_box_rows() {
+        // Within one row, across rows, and dragged upwards.
+        assert_eq!(rows_in_box(5.0, 10.0, 10), Some((0, 0)));
+        assert_eq!(rows_in_box(5.0, ROW_H * 2.0 + 1.0, 10), Some((0, 2)));
+        assert_eq!(rows_in_box(ROW_H * 3.5, ROW_H * 1.5, 10), Some((1, 3)));
+        // Past the end is clipped; fully below the rows selects nothing.
+        assert_eq!(rows_in_box(ROW_H * 8.5, ROW_H * 50.0, 10), Some((8, 9)));
+        assert_eq!(rows_in_box(ROW_H * 12.0, ROW_H * 14.0, 10), None);
+        // Above the list (scrolling up past the top) and an empty list.
+        assert_eq!(rows_in_box(-40.0, ROW_H * 0.5, 10), Some((0, 0)));
+        assert_eq!(rows_in_box(-40.0, -10.0, 10), None);
+        assert_eq!(rows_in_box(0.0, 100.0, 0), None);
+    }
+}
