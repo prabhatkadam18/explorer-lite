@@ -84,6 +84,41 @@ pub fn open_in_explorer(_path: &Path) -> io::Result<()> {
     Err(io::Error::other("only supported on Windows"))
 }
 
+/// Is this window the one the user is working in?
+#[cfg(windows)]
+pub fn is_foreground(hwnd: isize) -> bool {
+    // SAFETY: plain query.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize == hwnd }
+}
+
+/// Flash the taskbar button until the window is brought to the front.
+#[cfg(windows)]
+pub fn flash_window(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG};
+    if hwnd == 0 {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: hwnd as _,
+        dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    // SAFETY: fully initialized struct.
+    unsafe {
+        FlashWindowEx(&info);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_foreground(_hwnd: isize) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn flash_window(_hwnd: isize) {}
+
 /// Open Windows Explorer with the item selected.
 #[cfg(windows)]
 pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {

@@ -14,6 +14,7 @@ pub mod search;
 pub mod settings;
 pub mod shell;
 pub mod single;
+mod transfer;
 
 use std::path::Path;
 

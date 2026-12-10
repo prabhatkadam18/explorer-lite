@@ -1,14 +1,17 @@
 //! File operations. Long ones (copy, move, delete) run on a worker thread
 //! and report through a channel so any UI can show progress.
 
-use crate::{is_within, same_path};
+use crate::same_path;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
+use std::time::SystemTime;
+
+pub use crate::transfer::{start_restore, start_transfer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
@@ -35,9 +38,45 @@ pub enum JobEvent {
     Progress { done: usize, total: usize, current: String },
     /// A file inside it is being copied.
     Current(String),
+    /// Counting the work before starting: totals found so far.
+    Scanning { files: u64, bytes: u64 },
+    /// How far along the copy is, in bytes and files.
+    Bytes { done: u64, total: u64, files_done: u64, files_total: u64 },
+    /// A name is already taken; the job waits for `Job::answer`.
+    Conflict(Conflict),
     /// `done` lists (source, result) for each item that went through:
     /// for copy and move the new path, for delete the deleted path twice.
     Finished { errors: Vec<String>, cancelled: bool, done: Vec<(PathBuf, PathBuf)> },
+}
+
+/// An item that already exists where another is being copied or moved.
+#[derive(Clone, Debug)]
+pub struct Conflict {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    /// Both are folders (so "replace" means merge them).
+    pub is_dir: bool,
+    pub src_size: u64,
+    pub dest_size: u64,
+    pub src_modified: Option<SystemTime>,
+    pub dest_modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// Files: replace the existing one (it goes to the Recycle Bin when
+    /// possible). Folders: merge into the existing folder.
+    Replace,
+    Skip,
+    /// Give the incoming item a new name: "name (2)".
+    KeepBoth,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Answer {
+    pub resolution: Resolution,
+    /// Use the same answer for every later conflict in this job.
+    pub apply_to_all: bool,
 }
 
 pub struct Job {
@@ -46,190 +85,46 @@ pub struct Job {
     pub can_cancel: bool,
     pub rx: Receiver<JobEvent>,
     cancel: Arc<AtomicBool>,
+    paused: Option<Arc<AtomicBool>>,
+    answers: Option<Sender<Answer>>,
 }
 
 impl Job {
+    pub(crate) fn new(kind: JobKind, can_cancel: bool, rx: Receiver<JobEvent>, cancel: Arc<AtomicBool>) -> Job {
+        Job { kind, can_cancel, rx, cancel, paused: None, answers: None }
+    }
+
+    pub(crate) fn with_controls(mut self, paused: Arc<AtomicBool>, answers: Sender<Answer>) -> Job {
+        self.paused = Some(paused);
+        self.answers = Some(answers);
+        self
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
-}
 
-/// Copy or move `sources` into `dest_dir`. Never overwrites: a name that is
-/// taken gets " - Copy" (copy) or " (2)" (move) appended.
-pub fn start_transfer(sources: Vec<PathBuf>, dest_dir: PathBuf, mv: bool) -> Job {
-    let (tx, rx) = channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
-    thread::spawn(move || {
-        let mut errors = Vec::new();
-        let mut done = Vec::new();
-        let total = sources.len();
-        for (i, src) in sources.iter().enumerate() {
-            if flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let _ = tx.send(JobEvent::Progress {
-                done: i,
-                total,
-                current: src.display().to_string(),
-            });
-            match transfer_one(src, &dest_dir, mv, &flag, &tx, &mut errors) {
-                Ok(Some(dest)) => done.push((src.clone(), dest)),
-                Ok(None) => {}
-                Err(e) => errors.push(format!("{}: {e}", src.display())),
-            }
+    /// Whether this job can be paused (copies and moves can).
+    pub fn can_pause(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    pub fn pause(&self, on: bool) {
+        if let Some(p) = &self.paused {
+            p.store(on, Ordering::Relaxed);
         }
-        let _ = tx.send(JobEvent::Finished {
-            errors,
-            cancelled: flag.load(Ordering::Relaxed),
-            done,
-        });
-    });
-    Job {
-        kind: if mv { JobKind::Move } else { JobKind::Copy },
-        can_cancel: true,
-        rx,
-        cancel,
-    }
-}
-
-fn transfer_one(
-    src: &Path,
-    dest_dir: &Path,
-    mv: bool,
-    cancel: &AtomicBool,
-    tx: &Sender<JobEvent>,
-    errors: &mut Vec<String>,
-) -> io::Result<Option<PathBuf>> {
-    let name = src
-        .file_name()
-        .ok_or_else(|| io::Error::other("cannot copy a drive or share root"))?;
-    let src_is_dir = fs::symlink_metadata(src)?.is_dir();
-    let same_parent = src.parent().is_some_and(|p| same_path(p, dest_dir));
-
-    if mv && same_parent {
-        return Ok(None); // moving into the folder it is already in
-    }
-    if src_is_dir && is_within(dest_dir, src) {
-        return Err(io::Error::other("the destination is inside the source folder"));
     }
 
-    place(src, dest_dir, &name.to_string_lossy(), !mv && same_parent, src_is_dir, mv, cancel, tx, errors)
-}
+    pub fn is_paused(&self) -> bool {
+        self.paused.as_ref().is_some_and(|p| p.load(Ordering::Relaxed))
+    }
 
-/// Several jobs can run at once. Picking a free name and claiming it must be
-/// one step, or two jobs writing to the same folder could choose the same
-/// name and one would overwrite the other.
-static NAME_LOCK: Mutex<()> = Mutex::new(());
-
-/// Copy or move `src` into `dest_dir` under a free name based on `name`.
-/// A move is a rename when possible; otherwise it is a copy followed by
-/// removing the original (only if the copy fully succeeded).
-#[allow(clippy::too_many_arguments)]
-fn place(
-    src: &Path,
-    dest_dir: &Path,
-    name: &str,
-    as_copy: bool,
-    is_dir: bool,
-    mv: bool,
-    cancel: &AtomicBool,
-    tx: &Sender<JobEvent>,
-    errors: &mut Vec<String>,
-) -> io::Result<Option<PathBuf>> {
-    let dest = {
-        let _guard = NAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dest = unique_dest(dest_dir, name, as_copy, is_dir);
-        if mv && fs::rename(src, &dest).is_ok() {
-            return Ok(Some(dest));
+    /// Answer the conflict the job is waiting on.
+    pub fn answer(&self, a: Answer) {
+        if let Some(tx) = &self.answers {
+            let _ = tx.send(a);
         }
-        // Claim the name with an empty placeholder before letting go of the lock.
-        if is_dir {
-            fs::create_dir(&dest)?;
-        } else {
-            fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
-        }
-        dest
-    };
-
-    let before = errors.len();
-    if let Err(e) = copy_recursive(src, &dest, cancel, tx, errors, true) {
-        remove_created(&dest);
-        return Err(e);
     }
-    if cancel.load(Ordering::Relaxed) {
-        // Cancelled part-way: the original is untouched, drop the half copy.
-        remove_created(&dest);
-        return Ok(None);
-    }
-    if fs::symlink_metadata(&dest).is_err() {
-        return Ok(None); // nothing was made (a skipped folder link)
-    }
-    if !mv {
-        // A copy with some failed files is still reported, so undo can remove it.
-        return Ok(Some(dest));
-    }
-    if errors.len() == before {
-        if is_dir {
-            fs::remove_dir_all(src)?;
-        } else {
-            fs::remove_file(src)?;
-        }
-        Ok(Some(dest))
-    } else {
-        errors.push(format!(
-            "{}: not everything could be copied, so the original was kept; the partial copy is at {}",
-            src.display(),
-            dest.display()
-        ));
-        Ok(None)
-    }
-}
-
-/// Remove something this operation itself just created (a cancelled copy).
-fn remove_created(dest: &Path) {
-    match fs::symlink_metadata(dest) {
-        Ok(md) if md.is_dir() => {
-            let _ = fs::remove_dir_all(dest);
-        }
-        Ok(_) => {
-            let _ = fs::remove_file(dest);
-        }
-        Err(_) => {}
-    }
-}
-
-/// Undo of a move: put each `(now, original)` back at its original path.
-/// If that path has been taken since, a " (2)" name next to it is used.
-pub fn start_restore(pairs: Vec<(PathBuf, PathBuf)>) -> Job {
-    let (tx, rx) = channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = cancel.clone();
-    thread::spawn(move || {
-        let mut errors = Vec::new();
-        let mut done = Vec::new();
-        let total = pairs.len();
-        for (i, (now, original)) in pairs.iter().enumerate() {
-            if flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let _ = tx.send(JobEvent::Progress { done: i, total, current: now.display().to_string() });
-            let result = (|| -> io::Result<Option<PathBuf>> {
-                let is_dir = fs::symlink_metadata(now)?.is_dir();
-                let parent = original.parent().ok_or_else(|| io::Error::other("no parent folder"))?;
-                fs::create_dir_all(parent)?;
-                let name = original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                place(now, parent, &name, false, is_dir, true, &flag, &tx, &mut errors)
-            })();
-            match result {
-                Ok(Some(dest)) => done.push((now.clone(), dest)),
-                Ok(None) => {}
-                Err(e) => errors.push(format!("{}: {e}", now.display())),
-            }
-        }
-        let _ = tx.send(JobEvent::Finished { errors, cancelled: flag.load(Ordering::Relaxed), done });
-    });
-    Job { kind: JobKind::Undo, can_cancel: true, rx, cancel }
 }
 
 /// Undo of a delete: restore these paths from the Recycle Bin, taking the
@@ -242,7 +137,7 @@ pub fn start_restore_from_trash(paths: Vec<PathBuf>, since: i64) -> Job {
         let (errors, done) = restore_from_trash(&paths, since);
         let _ = tx.send(JobEvent::Finished { errors, cancelled: false, done });
     });
-    Job { kind: JobKind::Undo, can_cancel: false, rx, cancel }
+    Job::new(JobKind::Undo, false, rx, cancel)
 }
 
 #[cfg(windows)]
@@ -287,50 +182,6 @@ fn restore_from_trash(_paths: &[PathBuf], _since: i64) -> (Vec<String>, Vec<(Pat
     (vec!["only supported on Windows".into()], Vec::new())
 }
 
-fn copy_recursive(
-    src: &Path,
-    dst: &Path,
-    cancel: &AtomicBool,
-    tx: &Sender<JobEvent>,
-    errors: &mut Vec<String>,
-    // `dst` already exists as an empty placeholder made by `place`.
-    reserved: bool,
-) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let md = fs::symlink_metadata(src)?;
-    if md.is_dir() {
-        if !reserved {
-            fs::create_dir(dst)?;
-        }
-        for de in fs::read_dir(src)? {
-            let de = match de {
-                Ok(d) => d,
-                Err(e) => {
-                    errors.push(format!("{}: {e}", src.display()));
-                    continue;
-                }
-            };
-            let child = de.path();
-            if let Err(e) = copy_recursive(&child, &dst.join(de.file_name()), cancel, tx, errors, false) {
-                errors.push(format!("{}: {e}", child.display()));
-            }
-        }
-        Ok(())
-    } else if md.file_type().is_symlink() && fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
-        // Following folder links/junctions risks loops and duplicates; skip them.
-        errors.push(format!("{}: skipped folder link", src.display()));
-        if reserved {
-            let _ = fs::remove_file(dst);
-        }
-        Ok(())
-    } else {
-        let _ = tx.send(JobEvent::Current(src.display().to_string()));
-        fs::copy(src, dst).map(|_| ())
-    }
-}
-
 /// Send items to the Recycle Bin.
 pub fn start_delete(paths: Vec<PathBuf>) -> Job {
     let (tx, rx) = channel();
@@ -356,12 +207,7 @@ pub fn start_delete(paths: Vec<PathBuf>) -> Job {
         };
         let _ = tx.send(JobEvent::Finished { errors, cancelled: false, done });
     });
-    Job {
-        kind: JobKind::Delete,
-        can_cancel: false,
-        rx,
-        cancel,
-    }
+    Job::new(JobKind::Delete, false, rx, cancel)
 }
 
 /// A free name in `dir`. `as_copy` gives "name - Copy", "name - Copy (2)", ...
@@ -491,34 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn copy_move_rename() {
+    fn rename_and_new_folder() {
         let root = tmp();
-        let a = root.join("a");
         let b = root.join("b");
-        fs::create_dir_all(a.join("sub")).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(a.join("f.txt"), "hi").unwrap();
-        fs::write(a.join("sub").join("g.txt"), "yo").unwrap();
-
-        // Copy folder into b.
-        assert!(wait(start_transfer(vec![a.clone()], b.clone(), false)).is_empty());
-        assert_eq!(fs::read_to_string(b.join("a").join("sub").join("g.txt")).unwrap(), "yo");
-
-        // Copy a file into its own folder -> " - Copy".
-        assert!(wait(start_transfer(vec![a.join("f.txt")], a.clone(), false)).is_empty());
-        assert!(a.join("f - Copy.txt").exists());
-        assert!(wait(start_transfer(vec![a.join("f.txt")], a.clone(), false)).is_empty());
-        assert!(a.join("f - Copy (2).txt").exists());
-
-        // Copy a folder into itself is refused.
-        assert_eq!(wait(start_transfer(vec![a.clone()], a.join("sub"), false)).len(), 1);
-
-        // Move into b where "a" exists -> "a (2)".
-        assert!(wait(start_transfer(vec![a.clone()], b.clone(), true)).is_empty());
-        assert!(!a.exists());
-        assert!(b.join("a (2)").join("f.txt").exists());
-
-        // Rename and new folder.
+        fs::create_dir_all(b.join("a (2)")).unwrap();
+        fs::create_dir_all(b.join("a")).unwrap();
+        fs::write(b.join("a (2)").join("f.txt"), "hi").unwrap();
         let r = rename(&b.join("a (2)"), "renamed").unwrap();
         assert!(r.join("f.txt").exists());
         assert!(rename(&r, "a").is_err()); // taken
@@ -526,59 +350,6 @@ mod tests {
         let n2 = new_folder(&b).unwrap();
         assert_eq!(n1.file_name().unwrap(), "New folder");
         assert_eq!(n2.file_name().unwrap(), "New folder (2)");
-
-        // A copy cancelled before it starts leaves nothing behind.
-        let big = root.join("big");
-        fs::create_dir_all(&big).unwrap();
-        fs::write(big.join("1.txt"), "1").unwrap();
-        let flag = AtomicBool::new(true);
-        let (tx, _rx) = channel();
-        let mut errs = Vec::new();
-        let out = root.join("out");
-        fs::create_dir_all(&out).unwrap();
-        // copy_recursive returns at once when cancelled; simulate a half copy.
-        fs::create_dir_all(out.join("big")).unwrap();
-        fs::write(out.join("big").join("1.txt"), "1").unwrap();
-        remove_created(&out.join("big"));
-        assert!(!out.join("big").exists());
-        assert_eq!(transfer_one(&big, &out, false, &flag, &tx, &mut errs).unwrap(), None);
-        assert!(!out.join("big").exists() && big.join("1.txt").exists());
-
-        // Jobs running at the same time into one folder each get their own name.
-        let shared = root.join("shared");
-        fs::create_dir_all(&shared).unwrap();
-        let mut jobs = Vec::new();
-        for i in 0..8 {
-            let d = root.join(format!("src{i}"));
-            fs::create_dir_all(&d).unwrap();
-            fs::write(d.join("same.txt"), format!("{i}")).unwrap();
-            jobs.push(start_transfer(vec![d.join("same.txt")], shared.clone(), i % 2 == 0));
-        }
-        for j in jobs {
-            assert!(wait(j).is_empty());
-        }
-        let mut contents: Vec<String> = fs::read_dir(&shared)
-            .unwrap()
-            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
-            .collect();
-        contents.sort();
-        assert_eq!(contents, ["0", "1", "2", "3", "4", "5", "6", "7"]);
-
-        // Undo of a move puts things back.
-        let c = root.join("c");
-        fs::create_dir_all(&c).unwrap();
-        fs::write(root.join("m.txt"), "m").unwrap();
-        let job = start_transfer(vec![root.join("m.txt")], c.clone(), true);
-        let done = loop {
-            if let JobEvent::Finished { done, .. } = job.rx.recv().unwrap() {
-                break done;
-            }
-        };
-        assert_eq!(done, vec![(root.join("m.txt"), c.join("m.txt"))]);
-        let back: Vec<_> = done.into_iter().map(|(orig, now)| (now, orig)).collect();
-        assert!(wait(start_restore(back)).is_empty());
-        assert!(root.join("m.txt").exists() && !c.join("m.txt").exists());
-
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -31,7 +31,7 @@ Settings, pinned folders and recents are stored in `%APPDATA%\ExplorerLite\setti
 - Drag files onto a folder, a tab or a sidebar item to move them; hold Ctrl when dropping to copy. Rest on another tab while dragging to switch to it, then drop into its folder. Files dragged in from Windows Explorer are copied into the open folder
 - Properties (Alt+Enter or right-click): type, location, size, folder contents counted in the background, dates, attributes, drive space, and a button for the full Windows Properties dialog
 - Drag a box in the file list to select several items (start on blank space; Ctrl or Shift adds to the selection)
-- Tasks panel: every copy, move, delete and undo is a task with its own progress and Cancel; several run at the same time
+- Tasks panel: every copy, move, delete and undo is a task; several run at the same time. Copies and moves show percent, bytes, speed, time left and the current file, and can be paused, resumed or cancelled. When a name is taken you choose Replace (Merge for folders), Skip or Keep both, optionally for all remaining conflicts. Files another program has open are skipped and listed. The taskbar button flashes when a long task finishes or needs an answer while you are in another window
 - Filter the current folder as you type; press Enter to search subfolders (`*` and `?` wildcards work)
 - Sort by name (natural order), date, type, size
 
@@ -80,7 +80,7 @@ reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}" 
 - No FTP.
 - `\\server` alone (listing a server's shares) is not supported; enter a share.
 - SMB uses the credentials Windows already has. To sign in to a share, open it once in Windows Explorer and save the credentials.
-- Paste never overwrites: name clashes get " - Copy" (same folder) or " (2)".
+- Replaced files go to the Recycle Bin when the drive has one. Undo of a copy removes what the copy made, but does not bring replaced files back; restore those from the Recycle Bin.
 - Folder links/junctions are skipped when copying.
 - Items on network shares usually cannot go to the Recycle Bin and may be deleted permanently (the delete dialog warns about this).
 - Recent lists items opened in this app, not Windows' own recent list.

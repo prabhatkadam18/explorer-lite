@@ -43,8 +43,18 @@ struct RunningJob {
     label: Option<String>,
     /// What the task is, for the tasks panel: "Copying 50 items to Documents".
     title: String,
-    /// Files copied so far (inside folders too).
-    files: u64,
+    /// Counting before the copy starts: (files, bytes) found so far.
+    scanning: Option<(u64, u64)>,
+    /// (done, total) in bytes and in files, for copies and moves.
+    bytes: (u64, u64),
+    files: (u64, u64),
+    /// Recent (time, bytes done) readings, for the speed.
+    samples: std::collections::VecDeque<(f64, u64)>,
+    /// A name clash the job is waiting on an answer for.
+    conflict: Option<ops::Conflict>,
+    /// "Do this for all remaining conflicts" ticked.
+    apply_all: bool,
+    started: Option<f64>,
     finished: Option<Finished>,
 }
 
@@ -77,6 +87,100 @@ fn rows_in_box(y0: f32, y1: f32, n: usize) -> Option<(usize, usize)> {
     }
     let last = ((bottom / ROW_H).floor() as usize).min(n - 1);
     Some((first, last))
+}
+
+/// "45% · 1.2 GB of 2.6 GB · 85 MB/s · about 20 s left · 120 of 900 files"
+fn task_detail(rj: &RunningJob) -> String {
+    if let Some((files, bytes)) = rj.scanning {
+        return format!("Counting… {} files, {}", files, human_size(bytes));
+    }
+    let mut parts = Vec::new();
+    if let Some(f) = rj.fraction() {
+        parts.push(format!("{}%", (f * 100.0).floor() as u32));
+    }
+    let (done, total) = rj.bytes;
+    if total > 0 {
+        parts.push(format!("{} of {}", human_size(done), human_size(total)));
+    }
+    if rj.job.is_paused() {
+        parts.push("paused".into());
+    } else if let Some(speed) = rj.speed() {
+        parts.push(format!("{}/s", human_size(speed as u64)));
+        if total > done {
+            parts.push(time_left((total - done) as f64 / speed));
+        }
+    }
+    let (fd, ft) = rj.files;
+    if ft > 0 {
+        parts.push(format!("{} of {} file{}", fd.min(ft), ft, if ft == 1 { "" } else { "s" }));
+    } else if rj.total > 1 {
+        parts.push(format!("{} of {} items", (rj.done + 1).min(rj.total), rj.total));
+    }
+    parts.join("  ·  ")
+}
+
+fn time_left(secs: f64) -> String {
+    let s = secs.ceil().max(1.0) as u64;
+    match s {
+        0..=59 => format!("{s} s left"),
+        60..=3599 => format!("about {} min left", s.div_ceil(60)),
+        _ => format!("about {} h {} min left", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// The question shown inside a task when a name is taken. Returns the answer once given.
+fn conflict_prompt(ui: &mut Ui, c: &ops::Conflict, apply_all: &mut bool) -> Option<ops::Resolution> {
+    use ops::Resolution;
+    let mut answer = None;
+    let name = fm_core::entry::display_name(&c.dest);
+    let place = c.dest.parent().map(fm_core::entry::display_name).unwrap_or_default();
+    let warn = ui.visuals().warn_fg_color;
+    egui::Frame::new()
+        .fill(warn.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0, warn.gamma_multiply(0.6)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let what = if c.is_dir { format!("The folder \u{201c}{name}\u{201d}") } else { format!("\u{201c}{name}\u{201d}") };
+            ui.label(egui::RichText::new(format!("{what} already exists in {place}.")).strong());
+            if !c.is_dir {
+                let when = |t: Option<std::time::SystemTime>| {
+                    t.map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%m/%d/%Y %I:%M %p").to_string()).unwrap_or_default()
+                };
+                let newer = match (c.src_modified, c.dest_modified) {
+                    (Some(s), Some(d)) if s > d => (" (newer)", ""),
+                    (Some(s), Some(d)) if d > s => ("", " (newer)"),
+                    _ => ("", ""),
+                };
+                egui::Grid::new(("conflict", &c.dest)).num_columns(2).spacing(vec2(12.0, 2.0)).show(ui, |ui| {
+                    ui.weak("Existing");
+                    ui.label(format!("{} · {}{}", human_size(c.dest_size), when(c.dest_modified), newer.1));
+                    ui.end_row();
+                    ui.weak("Incoming");
+                    ui.label(format!("{} · {}{}", human_size(c.src_size), when(c.src_modified), newer.0));
+                    ui.end_row();
+                });
+            }
+            ui.horizontal(|ui| {
+                let (replace, tip) = if c.is_dir {
+                    ("Merge", "Copy into the existing folder; you are asked about any files in it with the same name")
+                } else {
+                    ("Replace", "The existing file goes to the Recycle Bin (if the drive has one)")
+                };
+                if ui.button(replace).on_hover_text(tip).clicked() {
+                    answer = Some(Resolution::Replace);
+                }
+                if ui.button("Skip").clicked() {
+                    answer = Some(Resolution::Skip);
+                }
+                if ui.button("Keep both").on_hover_text("Give the incoming one a new name, like \"name (2)\"").clicked() {
+                    answer = Some(Resolution::KeepBoth);
+                }
+                ui.checkbox(apply_all, "Do this for all remaining conflicts");
+            });
+        });
+    answer
 }
 
 fn count_items(n: usize) -> String {
@@ -124,8 +228,33 @@ impl RunningJob {
             origin: Origin::User,
             label: None,
             title,
-            files: 0,
+            scanning: None,
+            bytes: (0, 0),
+            files: (0, 0),
+            samples: Default::default(),
+            conflict: None,
+            apply_all: false,
+            started: None,
             finished: None,
+        }
+    }
+
+    /// Bytes per second over the last few seconds, once there is enough to tell.
+    fn speed(&self) -> Option<f64> {
+        let (first, last) = (self.samples.front()?, self.samples.back()?);
+        let span = last.0 - first.0;
+        (span >= 1.0 && last.1 > first.1).then(|| (last.1 - first.1) as f64 / span)
+    }
+
+    fn fraction(&self) -> Option<f32> {
+        if self.bytes.1 > 0 {
+            Some((self.bytes.0 as f64 / self.bytes.1 as f64).min(1.0) as f32)
+        } else if self.files.1 > 0 {
+            Some((self.files.0 as f64 / self.files.1 as f64).min(1.0) as f32)
+        } else if self.total > 1 {
+            Some(self.done as f32 / self.total as f32)
+        } else {
+            None
         }
     }
 
@@ -302,10 +431,12 @@ impl App {
 
         let now = ctx.input(|i| i.time);
         let mut finished = Vec::new();
+        let mut attention = false;
         for rj in &mut self.jobs {
             if rj.finished.is_some() {
                 continue;
             }
+            let started = *rj.started.get_or_insert(now);
             loop {
                 let ev = match rj.job.rx.try_recv() {
                     Ok(ev) => ev,
@@ -323,9 +454,25 @@ impl App {
                         rj.total = total;
                         rj.current = current;
                     }
-                    JobEvent::Current(c) => {
-                        rj.files += 1;
-                        rj.current = c;
+                    JobEvent::Current(c) => rj.current = c,
+                    JobEvent::Scanning { files, bytes } => rj.scanning = Some((files, bytes)),
+                    JobEvent::Bytes { done, total, files_done, files_total } => {
+                        rj.scanning = None;
+                        rj.bytes = (done, total);
+                        rj.files = (files_done, files_total);
+                        if rj.job.is_paused() {
+                            rj.samples.clear();
+                        } else {
+                            rj.samples.push_back((now, done));
+                            while rj.samples.front().is_some_and(|s| now - s.0 > 4.0) {
+                                rj.samples.pop_front();
+                            }
+                        }
+                    }
+                    JobEvent::Conflict(c) => {
+                        rj.conflict = Some(c);
+                        rj.apply_all = false;
+                        attention = true;
                     }
                     JobEvent::Finished { errors, cancelled, done } => {
                         let origin = std::mem::replace(&mut rj.origin, Origin::User);
@@ -337,12 +484,20 @@ impl App {
                             let more = if errors.len() > 1 { format!(" (+{} more)", errors.len() - 1) } else { String::new() };
                             format!("{}: finished with errors: {}{more}", rj.title, errors[0])
                         };
+                        // A long task ending while you are in another window: flash the taskbar.
+                        attention |= now - started > 10.0;
                         finished.push((rj.job.kind, done, rj.record, origin, cancelled, errors.is_empty(), status));
                         rj.current.clear();
                         rj.finished = Some(Finished { errors, cancelled, at: now });
                         break;
                     }
                 }
+            }
+        }
+        if attention {
+            self.show_tasks = true;
+            if !shell::is_foreground(self.hwnd) {
+                shell::flash_window(self.hwnd);
             }
         }
         let any_finished = !finished.is_empty();
@@ -1373,61 +1528,72 @@ impl App {
                 }
             });
         });
-        egui::ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (i, rj) in self.jobs.iter().enumerate() {
+        egui::ScrollArea::vertical().max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (i, rj) in self.jobs.iter_mut().enumerate() {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(&rj.title);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        match &rj.finished {
-                            None => {
-                                // Recycle Bin jobs run as one step and cannot be stopped part-way.
-                                if rj.job.can_cancel {
-                                    if ui.small_button("Cancel").clicked() {
-                                        rj.job.cancel();
-                                    }
-                                }
-                                let n = if rj.total > 0 { format!("{} of {}", (rj.done + 1).min(rj.total), rj.total) } else { String::new() };
-                                let files = if rj.files > 0 { format!("  ·  {} files copied", rj.files) } else { String::new() };
-                                ui.weak(format!("{n}{files}"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &rj.finished {
+                        None => {
+                            // Recycle Bin jobs run as one step and cannot be stopped part-way.
+                            if rj.job.can_cancel && ui.small_button("Cancel").clicked() {
+                                rj.job.pause(false);
+                                rj.job.cancel();
                             }
-                            Some(f) => {
-                                if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
-                                    dismiss = Some(i);
+                            if rj.job.can_pause() {
+                                let paused = rj.job.is_paused();
+                                if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
+                                    rj.job.pause(!paused);
+                                    rj.samples.clear();
                                 }
-                                if f.cancelled {
-                                    ui.weak("Cancelled");
-                                } else if f.errors.is_empty() {
-                                    ui.colored_label(Color32::from_rgb(16, 137, 62), "Done");
-                                } else {
-                                    let n = f.errors.len();
-                                    let shown: Vec<&str> = f.errors.iter().take(12).map(String::as_str).collect();
-                                    let more = if n > 12 { format!("\n… and {} more", n - 12) } else { String::new() };
-                                    ui.colored_label(ui.visuals().error_fg_color, format!("{n} error{}", if n == 1 { "" } else { "s" }))
-                                        .on_hover_text(format!("{}{more}", shown.join("\n")));
-                                }
+                            }
+                            if rj.conflict.is_some() {
+                                ui.colored_label(ui.visuals().warn_fg_color, "Waiting for you");
+                            } else if rj.job.is_paused() {
+                                ui.weak("Paused");
+                            }
+                        }
+                        Some(f) => {
+                            if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                                dismiss = Some(i);
+                            }
+                            if f.cancelled {
+                                ui.weak("Cancelled");
+                            } else if f.errors.is_empty() {
+                                ui.colored_label(Color32::from_rgb(16, 137, 62), "Done");
+                            } else {
+                                let n = f.errors.len();
+                                let shown: Vec<&str> = f.errors.iter().take(12).map(String::as_str).collect();
+                                let more = if n > 12 { format!("\n… and {} more", n - 12) } else { String::new() };
+                                ui.colored_label(ui.visuals().error_fg_color, format!("{n} problem{}", if n == 1 { "" } else { "s" }))
+                                    .on_hover_text(format!("{}{more}", shown.join("\n")));
                             }
                         }
                     });
                 });
-                match &rj.finished {
-                    None => {
-                        // By top-level items. A single big folder has no meaningful
-                        // fraction, so that case shows activity instead of a false percentage.
-                        let bar = if rj.total > 1 {
-                            egui::ProgressBar::new(rj.done as f32 / rj.total as f32)
-                        } else {
-                            egui::ProgressBar::new(1.0).animate(true)
-                        };
-                        ui.add(bar.desired_height(6.0).desired_width(ui.available_width()));
-                        if !rj.current.is_empty() {
-                            ui.add(egui::Label::new(egui::RichText::new(&rj.current).small().weak()).truncate());
-                        }
+                if let Some(f) = &rj.finished {
+                    if let Some(first) = f.errors.first() {
+                        ui.add(egui::Label::new(egui::RichText::new(first).small().color(ui.visuals().error_fg_color)).truncate());
                     }
-                    Some(f) => {
-                        if let Some(first) = f.errors.first() {
-                            ui.add(egui::Label::new(egui::RichText::new(first).small().color(ui.visuals().error_fg_color)).truncate());
-                        }
+                    continue;
+                }
+
+                let bar = match (rj.scanning, rj.fraction()) {
+                    (None, Some(f)) => egui::ProgressBar::new(f),
+                    // Waiting for an answer (or paused) is not activity: no moving bar.
+                    _ if rj.conflict.is_some() || rj.job.is_paused() => egui::ProgressBar::new(0.0),
+                    _ => egui::ProgressBar::new(1.0).animate(true),
+                };
+                ui.add(bar.desired_height(8.0).desired_width(ui.available_width()));
+                ui.label(egui::RichText::new(task_detail(rj)).small().weak());
+                if !rj.current.is_empty() && rj.conflict.is_none() {
+                    ui.add(egui::Label::new(egui::RichText::new(&rj.current).small().weak()).truncate());
+                }
+
+                if let Some(c) = rj.conflict.clone() {
+                    if let Some(answer) = conflict_prompt(ui, &c, &mut rj.apply_all) {
+                        rj.job.answer(ops::Answer { resolution: answer, apply_to_all: rj.apply_all });
+                        rj.conflict = None;
                     }
                 }
             }
@@ -1467,8 +1633,17 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.jobs.is_empty() {
                     let running = self.jobs.iter().filter(|j| j.finished.is_none()).count();
-                    let text = if running > 0 {
-                        format!("⏳ {running} task{} running", if running == 1 { "" } else { "s" })
+                    let waiting = self.jobs.iter().filter(|j| j.conflict.is_some()).count();
+                    let (done, total) = self
+                        .jobs
+                        .iter()
+                        .filter(|j| j.finished.is_none())
+                        .fold((0u64, 0u64), |acc, j| (acc.0 + j.bytes.0, acc.1 + j.bytes.1));
+                    let text = if waiting > 0 {
+                        format!("⚠ {waiting} task{} need{} an answer", if waiting == 1 { "" } else { "s" }, if waiting == 1 { "s" } else { "" })
+                    } else if running > 0 {
+                        let pct = if total > 0 { format!(" · {}%", done * 100 / total) } else { String::new() };
+                        format!("⏳ {running} task{} running{pct}", if running == 1 { "" } else { "s" })
                     } else {
                         format!("Tasks ({})", self.jobs.len())
                     };
