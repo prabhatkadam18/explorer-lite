@@ -26,6 +26,13 @@ static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
 static MAX_HOVER: AtomicBool = AtomicBool::new(false);
 static MAX_PRESSED: AtomicBool = AtomicBool::new(false);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// Windows said its settings changed (colours, transparency, accent).
+static SETTINGS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// True once after Windows' colour or transparency settings changed.
+pub fn take_settings_changed() -> bool {
+    SETTINGS_CHANGED.swap(false, Ordering::Relaxed)
+}
 
 pub fn set_layout(layout: Layout) {
     if let Ok(mut l) = LAYOUT.lock() {
@@ -43,10 +50,15 @@ fn contains(r: &PxRect, x: i32, y: i32) -> bool {
 }
 
 #[cfg(windows)]
-pub use imp::install;
+pub use imp::{install, set_glass};
 
 #[cfg(not(windows))]
 pub fn install(_hwnd: isize, _ctx: &egui::Context) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_glass(_hwnd: isize, _dark: bool) -> bool {
     false
 }
 
@@ -61,7 +73,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsZoomed, SetWindowPos, ShowWindow, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER,
         SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
-        WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+        WM_DWMCOLORIZATIONCOLORCHANGED, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_SETTINGCHANGE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
         WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
     };
 
@@ -91,6 +103,36 @@ mod imp {
             );
         }
         true
+    }
+
+    /// Windows 11's Acrylic behind the whole window: the desktop shows through,
+    /// blurred, wherever the app draws see-through colours. Windows does the
+    /// blur. `dark` also picks the dark or light frame and blur tint.
+    /// Returns false where Windows has no such effect (Windows 10, early 11):
+    /// the app then draws solid backgrounds.
+    pub fn set_glass(hwnd: isize, dark: bool) -> bool {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        use windows_sys::Win32::UI::Controls::MARGINS;
+        if hwnd == 0 {
+            return false;
+        }
+        let hwnd = hwnd as HWND;
+        let size = std::mem::size_of::<i32>() as u32;
+        // SAFETY: our live window; each attribute gets an i32 of the stated size.
+        unsafe {
+            let dark_mode: i32 = dark as i32;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark_mode as *const i32 as *const _, size);
+            // The blur fills the frame extended over the whole client area.
+            let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            if DwmExtendFrameIntoClientArea(hwnd, &margins) < 0 {
+                return false;
+            }
+            let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+            DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE as u32, &backdrop as *const i32 as *const _, size) >= 0
+        }
     }
 
     /// Height of the resize border at the top, in pixels for this window's DPI.
@@ -191,6 +233,11 @@ mod imp {
                 }
                 repaint();
                 0
+            }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                SETTINGS_CHANGED.store(true, Ordering::Relaxed);
+                repaint();
+                DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }

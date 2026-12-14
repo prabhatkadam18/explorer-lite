@@ -359,6 +359,23 @@ impl Tab {
             .collect()
     }
 
+    /// Drop from the selection whatever the filter or the hidden toggle no
+    /// longer shows, so no command acts on items that are out of sight.
+    pub fn keep_selection_visible(&mut self, show_hidden: bool) {
+        self.anchor = None;
+        if self.selected.is_empty() {
+            return;
+        }
+        let shown: HashSet<PathBuf> = self
+            .visible(show_hidden)
+            .into_iter()
+            .map(|i| &self.entries[i].path)
+            .filter(|p| self.selected.contains(*p))
+            .cloned()
+            .collect();
+        self.selected = shown;
+    }
+
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         // Keep listing order, not hash order.
         self.entries

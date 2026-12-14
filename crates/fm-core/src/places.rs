@@ -4,15 +4,19 @@ use crate::entry::Entry;
 use std::path::PathBuf;
 
 /// Standard user folders that exist on this machine.
-pub fn known_folders() -> Vec<(&'static str, PathBuf)> {
+pub fn known_folders() -> Vec<(String, PathBuf)> {
+    let home = dirs::home_dir();
+    // The user's own folder goes by its name (as in Explorer), not "Home",
+    // which is the app's overview page.
+    let home_name = home.as_deref().map(crate::entry::display_name).unwrap_or_else(|| "User folder".into());
     let candidates = [
-        ("Desktop", dirs::desktop_dir()),
-        ("Downloads", dirs::download_dir()),
-        ("Documents", dirs::document_dir()),
-        ("Pictures", dirs::picture_dir()),
-        ("Music", dirs::audio_dir()),
-        ("Videos", dirs::video_dir()),
-        ("Home", dirs::home_dir()),
+        ("Desktop".to_string(), dirs::desktop_dir()),
+        ("Downloads".to_string(), dirs::download_dir()),
+        ("Documents".to_string(), dirs::document_dir()),
+        ("Pictures".to_string(), dirs::picture_dir()),
+        ("Music".to_string(), dirs::audio_dir()),
+        ("Videos".to_string(), dirs::video_dir()),
+        (home_name, home),
     ];
     candidates
         .into_iter()
@@ -36,4 +40,19 @@ pub fn drives() -> Vec<Entry> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_user_folder_is_named_by_its_own_name_not_home() {
+        let known = known_folders();
+        assert!(known.iter().all(|(n, _)| n != "Home"), "\"Home\" is the app's overview page: {known:?}");
+        if let Some(home) = dirs::home_dir() {
+            let name = crate::entry::display_name(&home);
+            assert!(known.iter().any(|(n, p)| *n == name && *p == home), "{known:?}");
+        }
+    }
 }

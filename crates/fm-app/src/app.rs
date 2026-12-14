@@ -1,7 +1,7 @@
 //! The egui front end. All file-system work goes through `fm_core`.
 
 use crate::icons::{self, IconCache};
-use crate::item_menu::{self, ItemMenu, Ours, Pick, Quick};
+use crate::item_menu::{self, Glyph, ItemMenu, Ours, Pick, Quick};
 use crate::address_bar::{AddrOut, AddressBar};
 use crate::drag::{self, Drag};
 use crate::props_view::{PropsOut, PropsView};
@@ -361,6 +361,7 @@ enum Action {
     SetView(ViewMode),
     GridSize(f32),
     TogglePreview,
+    ToggleSidebar,
     QuickLook,
     /// Show the Windows right-click menu: for this item (and the rest of the
     /// selection), or for the open folder's empty space.
@@ -416,7 +417,7 @@ pub struct App {
     confirm_reset: Option<bool>,
     drives: Vec<Entry>,
     drives_rx: Option<Receiver<Vec<Entry>>>,
-    known: Vec<(&'static str, PathBuf)>,
+    known: Vec<(String, PathBuf)>,
     focus_address: bool,
     focus_filter: bool,
     last_title: String,
@@ -427,6 +428,16 @@ pub struct App {
     waker: Waker,
     /// Tabs drawn in the title bar (native caption removed).
     custom_frame: bool,
+    /// Windows' blur shows behind the window (Windows 11); else solid colours.
+    glass: bool,
+    look: style::Look,
+    /// The Windows accent colour, read at start.
+    accent: Option<[u8; 3]>,
+    /// The Settings window is open.
+    settings_open: bool,
+    /// Cut, copy and paste go through the Windows clipboard. Off in tests,
+    /// which must not touch the clipboard of the person running them.
+    system_clipboard: bool,
     addr: AddressBar,
     undo: UndoStack,
     props: Option<PropsView>,
@@ -472,6 +483,11 @@ impl App {
         let mut app = App {
             hwnd: 0,
             custom_frame: false,
+            glass: false,
+            look: style::look(true, false, None),
+            accent: shell::accent_color(),
+            settings_open: false,
+            system_clipboard: true,
             waker: waker.clone(),
             addr: AddressBar::default(),
             undo: UndoStack::default(),
@@ -523,13 +539,24 @@ impl App {
         app
     }
 
+    /// Colours for the current theme, and Windows' blur behind the window to match.
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let dark = self.settings.dark_mode;
+        // With Windows' transparency effects off, Windows draws the blur as a
+        // solid colour: use the solid look then, not see-through tints over it.
+        let blur = crate::chrome::set_glass(self.hwnd, dark);
+        self.glass = blur && shell::transparency_enabled();
+        self.look = style::look(dark, self.glass, self.accent);
+        style::apply(ctx, dark, &self.look);
+    }
+
     /// The window is ready: style it, take over its title bar, and let the
     /// background work started in `early` wake it.
     pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         style::install_fonts(&cc.egui_ctx);
-        style::apply(&cc.egui_ctx, self.settings.dark_mode);
         self.hwnd = window_handle(cc);
         self.custom_frame = crate::chrome::install(self.hwnd, &cc.egui_ctx);
+        self.apply_theme(&cc.egui_ctx);
         let _ = self.waker.0.set(cc.egui_ctx.clone());
         cc.egui_ctx.request_repaint();
     }
@@ -617,6 +644,8 @@ impl App {
                         attention |= now - started > 10.0;
                         finished.push((rj.job.kind, done, rj.record, origin, cancelled, errors.is_empty(), status));
                         rj.current.clear();
+                        // Cancelled while its question was up: the question goes with it.
+                        rj.conflict = None;
                         rj.finished = Some(Finished { errors, cancelled, at: now });
                         break;
                     }
@@ -787,7 +816,7 @@ impl App {
         let extended = ctx.input(|i| i.modifiers.shift);
         let pos = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
         let active = self.active;
-        let has_clip = fm_core::clipboard::has_files() || self.clipboard.is_some();
+        let has_clip = (self.system_clipboard && fm_core::clipboard::has_files()) || self.clipboard.is_some();
         let quick = |icon: BarIcon, id: u32, tip: &'static str, enabled: bool| Quick { icon, id, tip, enabled };
 
         let Some(p) = item else {
@@ -799,16 +828,16 @@ impl App {
                 quick(BarIcon::Properties, 17, "Properties", true),
             ];
             let ours = vec![
-                Ours::cmd(12, "Refresh", true),
+                Ours::cmd(12, Glyph::Refresh, "Refresh", true),
                 Ours::Separator,
-                if self.settings.is_pinned(&dir) { Ours::cmd(14, "Unpin this folder", true) } else { Ours::cmd(13, "Pin this folder", true) },
-                Ours::cmd(15, "Copy path", true),
-                Ours::cmd(16, "Open in Windows Explorer", true),
+                if self.settings.is_pinned(&dir) { Ours::cmd(14, Glyph::Unpin, "Unpin this folder", true) } else { Ours::cmd(13, Glyph::Pin, "Pin this folder", true) },
+                Ours::cmd(15, Glyph::CopyPath, "Copy path", true),
+                Ours::cmd(16, Glyph::Folder, "Open in Windows Explorer", true),
             ];
             let token = self.menus.list(MenuTarget::Folder(dir.clone()), extended);
             let key = item_menu::key_for_background(extended);
             let cached = self.menu_cache.get(&key).cloned();
-            let menu = ItemMenu::new(token, key, pos, quick, ours, item_menu::HIDE_FOR_BACKGROUND, cached);
+            let menu = ItemMenu::new(token, key, pos, quick, ours, item_menu::HIDE_FOR_BACKGROUND, cached).show_all(extended);
             self.menu = Some((menu, MenuCtx::Folder { dir }));
             return;
         };
@@ -840,23 +869,23 @@ impl App {
         ]);
         let mut ours = Vec::new();
         if single_dir {
-            ours.push(Ours::cmd(1, "Open in new tab", true));
+            ours.push(Ours::cmd(1, Glyph::NewTab, "Open in new tab", true));
             if self.settings.is_pinned(&p) {
-                ours.push(Ours::cmd(3, "Unpin from sidebar", true));
+                ours.push(Ours::cmd(3, Glyph::Unpin, "Unpin from sidebar", true));
             } else {
-                ours.push(Ours::cmd(2, "Pin to sidebar", true));
+                ours.push(Ours::cmd(2, Glyph::Pin, "Pin to sidebar", true));
             }
         }
-        ours.push(Ours::cmd(4, "Copy path", true));
+        ours.push(Ours::cmd(4, Glyph::CopyPath, "Copy path", true));
         if in_recent {
-            ours.push(Ours::cmd(5, "Remove from Recent", true));
+            ours.push(Ours::cmd(5, Glyph::Remove, "Remove from Recent", true));
         }
         // Items of the same kind get the same Windows commands: folders, drives, or files by type.
         let t = &self.tabs[active];
         let key = item_menu::key_for_items(&paths, |x| t.entries.iter().find(|e| e.path == x).is_some_and(|e| e.is_dir), extended);
         let cached = self.menu_cache.get(&key).cloned();
         let token = self.menus.list(MenuTarget::Items(paths.clone()), extended);
-        let menu = ItemMenu::new(token, key, pos, quick_row, ours, item_menu::HIDE_FOR_ITEMS, cached);
+        let menu = ItemMenu::new(token, key, pos, quick_row, ours, item_menu::HIDE_FOR_ITEMS, cached).show_all(extended);
         self.menu = Some((menu, MenuCtx::Items { p, paths, single_dir, virtual_loc }));
     }
 
@@ -1156,10 +1185,13 @@ impl App {
                         paths.len(),
                         if paths.len() == 1 { "" } else { "s" }
                     );
-                    let seq = match fm_core::clipboard::set_files(self.hwnd, &paths, cut) {
+                    let written = if self.system_clipboard { fm_core::clipboard::set_files(self.hwnd, &paths, cut) } else { Err(std::io::Error::other("off")) };
+                    let seq = match written {
                         Ok(()) => Some(fm_core::clipboard::sequence()),
                         Err(e) => {
-                            self.status = format!("Windows clipboard unavailable ({e}); paste works only in this app");
+                            if self.system_clipboard {
+                                self.status = format!("Windows clipboard unavailable ({e}); paste works only in this app");
+                            }
                             None
                         }
                     };
@@ -1173,7 +1205,8 @@ impl App {
                     return;
                 };
                 // Files copied or cut here or in Windows Explorer; else our in-app fallback.
-                let source = match fm_core::clipboard::get_files(self.hwnd) {
+                let from_system = if self.system_clipboard { fm_core::clipboard::get_files(self.hwnd) } else { Ok(None) };
+                let source = match from_system {
                     Ok(Some((paths, cut))) if !paths.is_empty() => Some((paths, cut, true)),
                     Ok(_) => self.clipboard.as_ref().filter(|c| c.seq.is_none()).map(|c| (c.paths.clone(), c.cut, false)),
                     Err(e) => {
@@ -1218,6 +1251,12 @@ impl App {
                 }
             }
             Action::CommitRename(path, typed) => {
+                // The rename may belong to a tab just switched away from.
+                let active = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.renaming.as_ref().is_some_and(|r| r.0 == path))
+                    .unwrap_or(active);
                 let t = &mut self.tabs[active];
                 t.renaming = None;
                 let Some(e) = t.entries.iter().find(|e| e.path == path) else { return };
@@ -1375,13 +1414,21 @@ impl App {
                     self.quick_look = !self.quick_look;
                 }
             }
+            Action::ToggleSidebar => {
+                self.settings.show_sidebar = !self.settings.show_sidebar;
+                self.save_settings();
+            }
             Action::SortBy(key, ascending) => self.tabs[active].sort_exact(key, ascending),
             Action::SettingsChanged => {
                 self.save_settings();
-                style::apply(ctx, self.settings.dark_mode);
+                self.apply_theme(ctx);
                 if !self.settings.show_recents && matches!(self.tabs[active].loc, Location::Recent) {
                     let s = &self.settings;
                     self.tabs[active].navigate(Location::Home, s);
+                }
+                let show_hidden = self.settings.show_hidden;
+                for t in &mut self.tabs {
+                    t.keep_selection_visible(show_hidden);
                 }
                 self.refresh_all();
             }
@@ -1430,9 +1477,13 @@ impl App {
                 // To the Recycle Bin, so even undoing a copy can be reversed.
                 let created: Vec<PathBuf> = pairs.iter().map(|(_, c)| c.clone()).collect();
                 let dest_dir = created.first().and_then(|c| c.parent()).map(Path::to_path_buf).unwrap_or_default();
+                // A merged copy made items in several folders; redo could only put
+                // them all into one, so there is no redo for that case.
+                let one_folder = created.iter().all(|c| c.parent() == created[0].parent());
                 let redo = RedoEntry::Copy { sources: pairs.into_iter().map(|(s, _)| s).collect(), dest_dir };
+                let origin = if one_folder { Origin::Undo(RedoSeed::Fixed(redo)) } else { Origin::User };
                 let n = created.len();
-                self.start_job(RunningJob::new(ops::start_delete(created), n, Record::None).with(Origin::Undo(RedoSeed::Fixed(redo)), label));
+                self.start_job(RunningJob::new(ops::start_delete(created), n, Record::None).with(origin, label));
             }
             UndoEntry::Move { pairs } => {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(orig, now)| (now, orig)).collect();
@@ -1720,9 +1771,8 @@ impl App {
     // ---------------------------------------------------------------- panels
 
     fn tab_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let dark = ui.visuals().dark_mode;
-        let active_fill = ui.visuals().panel_fill;
-        let strip_fill = style::tab_strip_fill(dark);
+        let active_fill = self.look.tab;
+        let strip_fill = self.look.strip;
         let custom = self.custom_frame;
         const TOP_PAD: f32 = 6.0;
         const BUTTON_W: f32 = 46.0;
@@ -1732,11 +1782,20 @@ impl App {
         // Leave room on the right for the window buttons and a bit of empty
         // strip to drag the window by, like Firefox.
         let reserved = if custom { BUTTON_W * 3.0 + 40.0 } else { 6.0 };
+        // Sidebar on/off, left of the tabs.
+        let toggle_rect = Rect::from_min_size(pos2(full.left() + 6.0, full.top() + TOP_PAD), vec2(widgets::TAB_H + 4.0, widgets::TAB_H));
         let tabs_rect = Rect::from_min_max(
-            pos2(full.left() + 6.0, full.top() + TOP_PAD),
+            pos2(toggle_rect.right() + 4.0, full.top() + TOP_PAD),
             pos2(full.right() - reserved, full.bottom()),
         );
-        let mut interactive: Vec<Rect> = Vec::new();
+        let mut interactive: Vec<Rect> = vec![toggle_rect];
+        let shown = self.settings.show_sidebar;
+        let toggle = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(toggle_rect), |ui| widgets::sidebar_toggle(ui, toggle_rect.size(), shown))
+            .inner;
+        if toggle.on_hover_text(if shown { "Hide the sidebar" } else { "Show the sidebar" }).clicked() {
+            actions.push(Action::ToggleSidebar);
+        }
 
         let n = self.tabs.len();
         let spacing = 2.0;
@@ -1934,6 +1993,10 @@ impl App {
                 "Filter"
             };
             let f = ui.add(TextEdit::singleline(&mut t.filter).desired_width(filter_w).hint_text(hint));
+            if f.changed() {
+                // Items the filter hides must not stay selected: Delete would take them too.
+                t.keep_selection_visible(self.settings.show_hidden);
+            }
             if std::mem::take(&mut self.focus_filter) {
                 f.request_focus();
             }
@@ -1948,7 +2011,7 @@ impl App {
         let in_dir = t.loc.dir().is_some();
         let has_sel = !t.selected.is_empty();
         let real_items = has_sel && !matches!(t.loc, Location::Home | Location::ThisPc | Location::Recent);
-        let can_paste = in_dir && (fm_core::clipboard::has_files() || self.clipboard.is_some());
+        let can_paste = in_dir && ((self.system_clipboard && fm_core::clipboard::has_files()) || self.clipboard.is_some());
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -2140,13 +2203,6 @@ impl App {
                 if !rj.current.is_empty() && rj.conflict.is_none() {
                     ui.add(egui::Label::new(egui::RichText::new(&rj.current).small().weak()).truncate());
                 }
-
-                if let Some(c) = rj.conflict.clone() {
-                    if let Some(answer) = conflict_prompt(ui, &c, &mut rj.apply_all) {
-                        rj.job.answer(ops::Answer { resolution: answer, apply_to_all: rj.apply_all });
-                        rj.conflict = None;
-                    }
-                }
             }
         });
         if let Some(i) = dismiss {
@@ -2213,17 +2269,21 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        use widgets::SideIcon;
         let cur = self.tabs[self.active].loc.clone();
-        let icons = &mut self.icons;
         let drag = &mut self.drag;
+        let accent = self.look.accent;
         let is_dir = |p: &Path| matches!(&cur, Location::Dir(d) if fm_core::same_path(d, p));
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if nav_row(ui, None, "🏠", "Home", cur == Location::Home).clicked() {
+        // Settings stays at the bottom; everything else scrolls above it.
+        const SETTINGS_H: f32 = 36.0;
+        let list_h = (ui.available_height() - SETTINGS_H).max(60.0);
+        egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+            if nav_row(ui, SideIcon::Home, accent, "Home", cur == Location::Home).clicked() {
                 actions.push(Action::Navigate(Location::Home));
             }
             if self.settings.show_recents {
-                let r = nav_row(ui, None, "🕓", "Recent", cur == Location::Recent);
+                let r = nav_row(ui, SideIcon::Recent, accent, "Recent", cur == Location::Recent);
                 if r.clicked() {
                     actions.push(Action::Navigate(Location::Recent));
                 }
@@ -2240,7 +2300,7 @@ impl App {
                 let n = self.settings.pinned.len();
                 for (i, p) in self.settings.pinned.iter().enumerate() {
                     let name = fm_core::entry::display_name(p);
-                    let r = nav_row(ui, icons.for_item(p, true, false), "📁", &name, is_dir(p)).on_hover_text(p.display().to_string());
+                    let r = nav_row(ui, SideIcon::Folder, accent, &name, is_dir(p)).on_hover_text(p.display().to_string());
                     drag::target(drag, ui, r.rect, p, &name);
                     if r.clicked() {
                         actions.push(Action::Navigate(Location::Dir(p.clone())));
@@ -2271,7 +2331,7 @@ impl App {
 
             section(ui, "Folders");
             for (name, p) in &self.known {
-                let r = nav_row(ui, icons.for_item(p, true, false), "📁", name, is_dir(p)).on_hover_text(p.display().to_string());
+                let r = nav_row(ui, SideIcon::Folder, accent, name, is_dir(p)).on_hover_text(p.display().to_string());
                 drag::target(drag, ui, r.rect, p, name);
                 if r.clicked() {
                     actions.push(Action::Navigate(Location::Dir(p.clone())));
@@ -2293,11 +2353,11 @@ impl App {
             }
 
             section(ui, "This PC");
-            if nav_row(ui, None, "💻", "This PC", cur == Location::ThisPc).clicked() {
+            if nav_row(ui, SideIcon::ThisPc, accent, "This PC", cur == Location::ThisPc).clicked() {
                 actions.push(Action::Navigate(Location::ThisPc));
             }
             for d in &self.drives {
-                let r = nav_row(ui, icons.for_item(&d.path, true, true), "🖴", &d.name, is_dir(&d.path));
+                let r = nav_row(ui, SideIcon::Drive, accent, &d.name, is_dir(&d.path));
                 drag::target(drag, ui, r.rect, &d.path, &d.name);
                 if r.clicked() {
                     actions.push(Action::Navigate(Location::Dir(d.path.clone())));
@@ -2307,6 +2367,80 @@ impl App {
                 }
             }
         });
+        ui.add_space((ui.available_height() - 30.0).max(0.0));
+        if nav_row(ui, SideIcon::Settings, accent, "Settings", self.settings_open).clicked() {
+            self.settings_open = !self.settings_open;
+        }
+    }
+
+    /// Settings: what to show, theme, default file manager, reset.
+    fn settings_window(&mut self, ctx: &egui::Context, esc_taken: bool, actions: &mut Vec<Action>) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        egui::Window::new("Settings")
+            // Our own header with a real close button, as in Properties
+            // (egui's title bar has only a small icon to click).
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(220.0, -48.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::close_button(ui).on_hover_text("Close (Esc)").clicked() {
+                            open = false;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new("Settings").strong().size(15.0));
+                        });
+                    });
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("Show").small().weak());
+                changed |= ui.checkbox(&mut self.settings.show_extensions, "File name extensions").changed();
+                changed |= ui.checkbox(&mut self.settings.show_hidden, "Hidden items").changed();
+                changed |= ui.checkbox(&mut self.settings.show_recents, "Recent in the sidebar").changed();
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Look").small().weak());
+                ui.horizontal(|ui| {
+                    let mut dark = self.settings.dark_mode;
+                    changed |= ui.radio_value(&mut dark, true, "Dark").changed();
+                    changed |= ui.radio_value(&mut dark, false, "Light").changed();
+                    self.settings.dark_mode = dark;
+                });
+                if !self.glass {
+                    let why = if shell::transparency_enabled() {
+                        "The see-through glass needs Windows 11."
+                    } else {
+                        "The see-through glass is off because Windows' transparency effects are off (Settings > Personalization > Colors)."
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(why).small().weak()).wrap());
+                }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Windows").small().weak());
+                let mut is_default = self.is_default;
+                if ui
+                    .checkbox(&mut is_default, "Default file manager")
+                    .on_hover_text("Open folders from the desktop, other programs and Win+E in Explorer Lite.\nFor your user account only; untick to go back to Windows Explorer.")
+                    .changed()
+                {
+                    actions.push(Action::SetDefault(is_default));
+                }
+                if ui.button("Reset to Windows defaults…").on_hover_text("Undo everything Explorer Lite changed in Windows").clicked() {
+                    actions.push(Action::AskReset);
+                }
+            });
+        if !esc_taken && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            open = false;
+        }
+        self.settings_open = open;
+        if changed {
+            actions.push(Action::SettingsChanged);
+        }
     }
 
     fn file_list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -2378,6 +2512,7 @@ impl App {
             }
             let r = Rect::from_min_size(pos2(x, hdr.top()), vec2(cw, hdr.height()));
             let resp = ui.interact(r, ui.scope_id().with(("hdr", label)), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, sortable, format!("Sort by {label}")));
             if resp.hovered() && sortable {
                 ui.painter().rect_filled(r, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
             }
@@ -2391,6 +2526,10 @@ impl App {
             );
             if resp.clicked() && sortable {
                 actions.push(Action::SetSort(key));
+            }
+            // The column headers are always there, even in a full folder: the folder's menu.
+            if resp.secondary_clicked() && in_dir {
+                actions.push(Action::ShellMenu(None));
             }
         }
         if !grid {
@@ -2525,21 +2664,31 @@ impl App {
                 };
                 let resp = ui.interact(rect, ui.make_persistent_id(("item", &e.path)), Sense::click_and_drag());
                 let is_sel = selected.contains(&e.path);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, is_sel, e.display(show_ext)));
 
                 // A drag that starts on an item's icon or name (or anywhere on a
                 // selected row) drags files; one that starts on the blank part of
                 // a row draws a selection box. Left button only: a right-click
                 // that moves a little must not move files.
                 let drag_started = resp.drag_started_by(egui::PointerButton::Primary) && renaming.is_none();
-                let on_name = drag_started && (lay.grid || {
+                // Whether `x` is on the item's icon or name (not the blank rest of the row).
+                let over_name = |x: Option<f32>| {
                     let text_w = ui
                         .painter()
                         .layout_no_wrap(e.display(show_ext).to_string(), FontId::proportional(14.0), Color32::WHITE)
                         .size()
                         .x;
                     let name_right = rect.left() + (30.0 + text_w + 8.0).min(cols.name_w);
-                    press_x.is_some_and(|x| x <= name_right)
-                });
+                    x.is_some_and(|x| x <= name_right)
+                };
+                let on_name = drag_started && (lay.grid || over_name(press_x));
+                // Right-click on the blank part of a row: the folder's own menu, as on
+                // empty space (a full folder may have no empty space left to click).
+                let blank_right_click = resp.secondary_clicked()
+                    && !is_sel
+                    && in_dir
+                    && !lay.grid
+                    && !over_name(resp.interact_pointer_pos().map(|p| p.x));
                 if drag_started && !(is_sel || on_name) {
                     start_marquee = true;
                 }
@@ -2557,14 +2706,15 @@ impl App {
                 let is_cut = cut_paths.iter().any(|p| p == &e.path);
 
                 // Selection.
-                if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
+                if resp.clicked() || (resp.secondary_clicked() && !is_sel && !blank_right_click) {
                     if modifiers.command && resp.clicked() {
                         if !selected.remove(&e.path) {
                             selected.insert(e.path.clone());
                         }
                         *anchor = Some(vi);
                     } else if modifiers.shift && resp.clicked() {
-                        let from = anchor.unwrap_or(vi);
+                        // The list may have shrunk since the anchor was set.
+                        let from = anchor.filter(|&a| a < visible.len()).unwrap_or(vi);
                         let (a, b) = if from <= vi { (from, vi) } else { (vi, from) };
                         selected.clear();
                         for r in a..=b {
@@ -2621,7 +2771,10 @@ impl App {
                     }
                 }
 
-                if resp.secondary_clicked() {
+                if blank_right_click {
+                    selected.clear();
+                    actions.push(Action::ShellMenu(None));
+                } else if resp.secondary_clicked() {
                     actions.push(Action::ShellMenu(Some(e.path.clone())));
                 }
             }
@@ -2963,13 +3116,36 @@ impl App {
                 if also_settings {
                     // Start over from the defaults, without writing a settings file again.
                     self.settings = Settings::default();
-                    style::apply(ctx, self.settings.dark_mode);
+                    self.apply_theme(ctx);
                     self.refresh_all();
                 }
                 self.status = report.summary().replace('\n', "  ");
             }
             Some(false) => self.confirm_reset = None,
             None => self.confirm_reset = Some(also_settings),
+        }
+    }
+
+    /// A copy or move found the name taken: ask in the middle of the window, as
+    /// Explorer does. (Inside the tasks panel the answer buttons could end up
+    /// below the bottom of a small window, out of reach.)
+    fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(rj) = self.jobs.iter_mut().find(|j| j.conflict.is_some() && j.finished.is_none()) else { return };
+        let Some(c) = rj.conflict.clone() else { return };
+        let mut answer = None;
+        egui::Window::new("Name already in use")
+            .id(egui::Id::unique("conflict-dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.weak(&rj.title);
+                ui.add_space(4.0);
+                answer = conflict_prompt(ui, &c, &mut rj.apply_all);
+            });
+        if let Some(a) = answer {
+            rj.job.answer(ops::Answer { resolution: a, apply_to_all: rj.apply_all });
+            rj.conflict = None;
         }
     }
 
@@ -3001,7 +3177,9 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    // Enter typed into a text box (the filter, the address) is not an answer.
+                    let typing = ui.ctx().egui_wants_keyboard_input();
+                    if ui.button("Delete").clicked() || (!typing && ui.input(|i| i.key_pressed(Key::Enter))) {
                         decision = Some(true);
                     }
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -3030,6 +3208,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// With glass, the window's background is left empty for Windows' blur.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.glass {
+            [0.0; 4]
+        } else {
+            self.look.panel.to_normalized_gamma_f32()
+        }
+    }
+
     /// Runs even while the window is minimized, so a folder opened from
     /// elsewhere can bring it back.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -3038,6 +3225,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Windows' colours or transparency setting changed: follow them.
+        if crate::chrome::take_settings_changed() {
+            self.accent = shell::accent_color();
+            self.apply_theme(&ctx);
+        }
         self.poll(&ctx);
         let mut actions = Vec::new();
         // Esc belongs to whatever is in progress; only otherwise does it close Properties.
@@ -3050,7 +3242,11 @@ impl eframe::App for App {
             || ctx.egui_wants_keyboard_input();
         if self.quick_look {
             self.quick_look_keys(&ctx);
-        } else if self.confirm_delete.is_none() && self.confirm_reset.is_none() && self.menu.is_none() {
+        } else if self.confirm_delete.is_none()
+            && self.confirm_reset.is_none()
+            && self.menu.is_none()
+            && !self.jobs.iter().any(|j| j.conflict.is_some())
+        {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -3059,31 +3255,37 @@ impl eframe::App for App {
             d.over_tab = false;
         }
 
-        let strip = style::tab_strip_fill(ui.visuals().dark_mode);
+        // The frame (tabs, toolbar, sidebar, panes) sits on the window's glass;
+        // the command bar, the file list and the item count sit on a rounded card.
+        let look = self.look;
+        let on_glass = egui::Frame::new().fill(look.panel);
         egui::Panel::top("tabs")
-            .frame(egui::Frame::new().fill(strip))
+            .frame(egui::Frame::new().fill(look.strip))
+            .show_separator_line(false)
             .show(ui, |ui| self.tab_bar(ui, &mut actions));
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(2.0);
-            self.toolbar(ui, &mut actions);
-            self.command_bar(ui, &mut actions);
-            ui.add_space(2.0);
-        });
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::top("toolbar")
+            .frame(on_glass.inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 6 }))
+            .show_separator_line(false)
+            .show(ui, |ui| self.toolbar(ui, &mut actions));
         if self.show_tasks && !self.jobs.is_empty() {
-            egui::Panel::bottom("tasks").show(ui, |ui| {
-                ui.add_space(2.0);
-                self.tasks_panel(ui);
-                ui.add_space(2.0);
-            });
+            egui::Panel::bottom("tasks")
+                .frame(on_glass.inner_margin(egui::Margin::symmetric(10, 6)))
+                .show_separator_line(false)
+                .show(ui, |ui| self.tasks_panel(ui));
         }
-        egui::Panel::left("sidebar")
-            .resizable(true)
-            .default_size(210.0)
-            .size_range(140.0..=400.0)
-            .show(ui, |ui| self.sidebar(ui, &mut actions));
+        if self.settings.show_sidebar {
+            egui::Panel::left("sidebar")
+                .frame(on_glass.inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 6 }))
+                .show_separator_line(false)
+                .resizable(true)
+                .default_size(210.0)
+                .size_range(140.0..=400.0)
+                .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
         if self.settings.preview_pane {
             let pane = egui::Panel::right("preview")
+                .frame(on_glass.inner_margin(egui::Margin { left: 4, right: 8, top: 0, bottom: 8 }))
+                .show_separator_line(false)
                 .resizable(true)
                 .default_size(self.settings.preview_width)
                 .size_range(200.0..=720.0)
@@ -3094,10 +3296,39 @@ impl eframe::App for App {
                 self.settings_dirty = true;
             }
         }
-        egui::CentralPanel::default().show(ui, |ui| self.file_list(ui, &mut actions));
+        let left = if self.settings.show_sidebar { 0 } else { 8 };
+        let right = if self.settings.preview_pane { 0 } else { 8 };
+        egui::CentralPanel::default()
+            .frame(on_glass.inner_margin(egui::Margin { left, right, top: 0, bottom: 8 }))
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(look.card)
+                    .stroke(egui::Stroke::new(1.0, look.card_stroke))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin { left: 6, right: 6, top: 4, bottom: 2 })
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        egui::Panel::top("commands")
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: 4 }))
+                            .show(ui, |ui| self.command_bar(ui, &mut actions));
+                        egui::Panel::bottom("status")
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 3)))
+                            .show(ui, |ui| self.status_bar(ui));
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ui, |ui| self.file_list(ui, &mut actions));
+                    });
+            });
         self.draw_menu(&ctx);
+        // Esc closes Settings only when nothing in front of it wanted the key.
+        let esc_for_others = esc_taken
+            || self.quick_look
+            || self.confirm_reset.is_some()
+            || self.jobs.iter().any(|j| j.conflict.is_some());
+        self.settings_window(&ctx, esc_for_others, &mut actions);
         self.quick_look_window(&ctx);
         self.delete_dialog(&ctx);
+        self.conflict_dialog(&ctx);
         self.reset_dialog(&ctx);
         self.finish_drag(&ctx, &mut actions);
         self.external_drop(&ctx, &mut actions);
@@ -3183,8 +3414,7 @@ fn paint_row(ui: &Ui, rect: Rect, e: &Entry, icon: Option<egui::TextureId>, c: &
     let mut x = rect.left() + c.name_w;
     if c.date_w > 0.0 {
         if let Some(m) = e.modified {
-            let dt: chrono::DateTime<chrono::Local> = m.into();
-            painter.text(pos2(x + 6.0, y), Align2::LEFT_CENTER, dt.format("%m/%d/%Y %I:%M %p").to_string(), small.clone(), weak);
+            painter.text(pos2(x + 6.0, y), Align2::LEFT_CENTER, date_label(m, std::time::SystemTime::now()), small.clone(), weak);
         }
         x += c.date_w;
     }
@@ -3251,17 +3481,19 @@ fn paint_tile(
 }
 
 /// A full-width clickable sidebar row.
-fn nav_row(ui: &mut Ui, icon: Option<egui::TextureId>, glyph: &str, label: &str, selected: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+/// A sidebar row: a line icon in the accent colour, and a label.
+fn nav_row(ui: &mut Ui, icon: widgets::SideIcon, accent: Color32, label: &str, selected: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, label));
     let v = ui.visuals();
     if selected {
-        ui.painter().rect_filled(rect, 4.0, v.selection.bg_fill);
+        ui.painter().rect_filled(rect, 6.0, v.widgets.active.weak_bg_fill);
+        ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0, v.widgets.noninteractive.bg_stroke.color), egui::StrokeKind::Inside);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect, 6.0, v.widgets.hovered.weak_bg_fill);
     }
     let y = rect.center().y;
-    let glyph_color = if glyph == "📁" { Color32::from_rgb(230, 180, 60) } else { v.text_color() };
-    icons::draw(ui.painter(), pos2(rect.left() + 8.0, y), icon, glyph, glyph_color, false);
+    widgets::draw_side_icon(ui.painter(), pos2(rect.left() + 16.0, y), icon, accent);
     let text_rect = Rect::from_min_max(pos2(rect.left() + 32.0, rect.top()), pos2(rect.right() - 4.0, rect.bottom()));
     ui.painter_at(text_rect).text(pos2(text_rect.left(), y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), v.text_color());
     resp
@@ -3271,6 +3503,21 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
     ui.label(egui::RichText::new(title).small().strong().color(ui.visuals().weak_text_color()));
     ui.add_space(2.0);
+}
+
+/// When something changed, the way people say it: "Just now", "5 min ago",
+/// "3 h ago", "2 d ago" within the last week; the date and time before that
+/// (or for times in the future, from a wrong clock).
+fn date_label(t: std::time::SystemTime, now: std::time::SystemTime) -> String {
+    let full = || chrono::DateTime::<chrono::Local>::from(t).format("%m/%d/%Y %I:%M %p").to_string();
+    let Ok(age) = now.duration_since(t) else { return full() };
+    match age.as_secs() {
+        s if s < 60 => "Just now".into(),
+        s if s < 3_600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3_600),
+        s if s < 7 * 86_400 => format!("{} d ago", s / 86_400),
+        _ => full(),
+    }
 }
 
 pub(crate) fn human_size(b: u64) -> String {
@@ -3305,6 +3552,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dates_read_like_speech_for_the_last_week() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ago = |s: u64| date_label(now - Duration::from_secs(s), now);
+        assert_eq!(ago(5), "Just now");
+        assert_eq!(ago(5 * 60 + 10), "5 min ago");
+        assert_eq!(ago(14 * 3_600), "14 h ago");
+        assert_eq!(ago(5 * 86_400), "5 d ago");
+        assert!(ago(30 * 86_400).contains('/'), "older items show the date");
+        assert!(date_label(now + Duration::from_secs(60), now).contains('/'), "a future time shows the date");
+    }
+
+    #[test]
     fn selection_box_rows() {
         // Within one row, across rows, and dragged upwards.
         assert_eq!(rows_in_box(5.0, 10.0, 10, ROW_H), Some((0, 0)));
@@ -3330,3 +3590,7 @@ mod tests {
         assert!(items_in_box(&lay, p(320.0, 10.0), p(400.0, 200.0), 7).is_empty(), "beside the tiles");
     }
 }
+
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+mod ui_tests;

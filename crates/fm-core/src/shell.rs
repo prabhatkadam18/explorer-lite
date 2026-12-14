@@ -143,3 +143,47 @@ pub fn open_with(_path: &Path) -> io::Result<()> {
 pub fn reveal_in_explorer(_path: &Path) -> io::Result<()> {
     Err(io::Error::other("only supported on Windows"))
 }
+
+/// The Windows accent colour (Settings > Personalization > Colors) as RGB, or
+/// None if it cannot be read. Only reads the registry.
+#[cfg(windows)]
+pub fn accent_color() -> Option<[u8; 3]> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name) = (w(r"Software\Microsoft\Windows\DWM"), w("AccentColor"));
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated names; a DWORD-sized output buffer.
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut value as *mut u32 as *mut _, &mut size)
+    };
+    // Stored as 0xAABBGGRR.
+    (r == 0).then_some([(value & 0xFF) as u8, ((value >> 8) & 0xFF) as u8, ((value >> 16) & 0xFF) as u8])
+}
+
+#[cfg(not(windows))]
+pub fn accent_color() -> Option<[u8; 3]> {
+    None
+}
+
+/// Whether Windows' transparency effects are on (Settings > Personalization >
+/// Colors). When off, Windows draws blur and Mica as solid colours. Only reads
+/// the registry; missing means on (the Windows default).
+#[cfg(windows)]
+pub fn transparency_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name) = (w(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w("EnableTransparency"));
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated names; a DWORD-sized output buffer.
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut value as *mut u32 as *mut _, &mut size)
+    };
+    r != 0 || value != 0
+}
+
+#[cfg(not(windows))]
+pub fn transparency_enabled() -> bool {
+    false
+}

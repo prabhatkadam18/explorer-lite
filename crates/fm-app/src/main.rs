@@ -76,7 +76,9 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Explorer Lite")
             .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([640.0, 400.0]),
+            .with_min_inner_size([640.0, 400.0])
+            // See-through, so Windows' blur can show behind the app (glass).
+            .with_transparent(true),
         ..Default::default()
     };
     // Settings, the first folder and the helpers start now, while Windows

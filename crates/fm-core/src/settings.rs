@@ -22,6 +22,8 @@ pub struct Settings {
     pub preview_pane: bool,
     /// Preview pane width, in points.
     pub preview_width: f32,
+    /// The sidebar (Home, pinned folders, drives) is shown.
+    pub show_sidebar: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,12 +51,28 @@ impl Default for Settings {
             grid_size: 96.0,
             preview_pane: false,
             preview_width: 300.0,
+            show_sidebar: true,
         }
+    }
+}
+
+/// A settings file used instead of the real one (tests).
+static TEST_FILE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Make settings load from and save to `path` instead of the user's own
+/// settings file. For tests: they must never change the real settings.
+#[doc(hidden)]
+pub fn use_file_for_tests(path: PathBuf) {
+    if let Ok(mut f) = TEST_FILE.write() {
+        *f = Some(path);
     }
 }
 
 impl Settings {
     pub fn file_path() -> Option<PathBuf> {
+        if let Some(p) = TEST_FILE.read().ok().and_then(|f| f.clone()) {
+            return Some(p);
+        }
         // Debug builds keep their own settings, so trying things out never
         // changes the settings of the installed app.
         let folder = if cfg!(debug_assertions) { "ExplorerLite-debug" } else { "ExplorerLite" };

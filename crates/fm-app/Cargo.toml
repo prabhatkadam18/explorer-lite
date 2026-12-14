@@ -19,9 +19,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# Runs the app's screens off-screen with simulated clicks and keys (tests only).
+egui_kittest = { version = "0.38", features = ["eframe"] }
+# To clear the tests' own files out of the Recycle Bin afterwards.
+trash = "5"

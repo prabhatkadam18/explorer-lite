@@ -18,6 +18,13 @@ pub enum NavIcon {
 pub fn nav_button(ui: &mut Ui, icon: NavIcon, enabled: bool) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(NAV_BUTTON, sense);
+    let name = match icon {
+        NavIcon::Back => "Back",
+        NavIcon::Forward => "Forward",
+        NavIcon::Up => "Up",
+        NavIcon::Refresh => "Refresh",
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     let v = ui.visuals();
     if enabled && resp.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, 6.0, v.widgets.active.weak_bg_fill);
@@ -103,16 +110,22 @@ pub const TAB_H: f32 = 34.0;
 /// One tab: rounded card when active, flat with hover otherwise (like Firefox).
 pub fn tab(ui: &mut Ui, id: egui::Id, width: f32, look: TabLook<'_>, active_fill: Color32, strip_fill: Color32) -> TabOutput {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, look.active, look.title));
     let resp = resp.on_hover_text(look.tooltip);
     let v = ui.visuals().clone();
     let painter = ui.painter();
     let card = rect.shrink2(vec2(2.0, 3.0));
 
     if look.active {
-        // Soft shadow, then the card.
-        painter.rect_filled(card.translate(vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha(if v.dark_mode { 90 } else { 28 }));
+        // Solid tab: a soft shadow under the card. See-through (glass) tab: a
+        // shadow would show through it, so a thin light outline instead.
+        let solid = active_fill.a() == 255;
+        if solid {
+            painter.rect_filled(card.translate(vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha(if v.dark_mode { 90 } else { 28 }));
+        }
         painter.rect_filled(card, 7.0, active_fill);
-        painter.rect_stroke(card, 7.0, Stroke::new(1.0, Color32::from_black_alpha(if v.dark_mode { 60 } else { 18 })), StrokeKind::Inside);
+        let edge = if solid { Color32::from_black_alpha(if v.dark_mode { 60 } else { 18 }) } else { v.widgets.noninteractive.bg_stroke.color };
+        painter.rect_stroke(card, 7.0, Stroke::new(1.0, edge), StrokeKind::Inside);
     } else if resp.hovered() {
         painter.rect_filled(card, 7.0, v.widgets.hovered.weak_bg_fill);
     } else if look.divider {
@@ -159,6 +172,7 @@ pub fn tab(ui: &mut Ui, id: egui::Id, width: f32, look: TabLook<'_>, active_fill
     let mut close = false;
     if show_close {
         let cr = ui.interact(close_rect, id.with("close"), Sense::click());
+        cr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {}", look.title)));
         if cr.hovered() {
             painter.rect_filled(close_rect, 4.0, v.widgets.hovered.bg_fill);
         }
@@ -250,6 +264,27 @@ pub enum BarIcon {
     PreviewPane,
 }
 
+impl BarIcon {
+    /// What the button is called (for screen readers and tests).
+    pub fn name(self) -> &'static str {
+        match self {
+            BarIcon::NewFolder => "New folder",
+            BarIcon::Cut => "Cut",
+            BarIcon::Copy => "Copy",
+            BarIcon::Paste => "Paste",
+            BarIcon::Rename => "Rename",
+            BarIcon::Delete => "Delete",
+            BarIcon::Undo => "Undo",
+            BarIcon::Redo => "Redo",
+            BarIcon::Properties => "Properties",
+            BarIcon::View => "View options",
+            BarIcon::DetailsView => "Details view",
+            BarIcon::GridView => "Grid view",
+            BarIcon::PreviewPane => "Preview pane",
+        }
+    }
+}
+
 /// A command-bar button with a line-drawn icon: 34x30, no frame until hovered.
 /// Drawn as vectors so every icon has the same weight and stays sharp at any scale.
 pub fn bar_button(ui: &mut Ui, icon: BarIcon, enabled: bool) -> Response {
@@ -264,6 +299,7 @@ pub fn bar_toggle(ui: &mut Ui, icon: BarIcon, on: bool) -> Response {
 fn bar_button_inner(ui: &mut Ui, icon: BarIcon, enabled: bool, on: bool) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 30.0), sense);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, icon.name()));
     let v = ui.visuals();
     let bg = if on {
         Some(v.selection.bg_fill)
@@ -398,6 +434,7 @@ fn draw_bar_icon(p: &egui::Painter, c: Pos2, icon: BarIcon, s: Stroke, behind: C
 /// target, highlighted red on hover like a Windows close button.
 pub fn close_button(ui: &mut Ui) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
     let v = ui.visuals();
     let (bg, fg) = if resp.is_pointer_button_down_on() {
         (Some(Color32::from_rgb(200, 64, 50)), Color32::WHITE)
@@ -411,4 +448,80 @@ pub fn close_button(ui: &mut Ui) -> Response {
     }
     cross(ui.painter(), rect.center(), 5.0, false, Stroke::new(1.5, fg));
     resp.on_hover_text("Close")
+}
+
+/// Line-drawn sidebar icons, in the accent colour.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SideIcon {
+    Home,
+    Recent,
+    Folder,
+    ThisPc,
+    Drive,
+    Settings,
+}
+
+/// Draw a sidebar icon centred on `c` (about 16 points square).
+pub fn draw_side_icon(p: &egui::Painter, c: Pos2, icon: SideIcon, color: Color32) {
+    let s = Stroke::new(1.4, color);
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let line = |pts: &[(f32, f32)]| p.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), s));
+    let closed = |pts: &[(f32, f32)]| p.add(Shape::closed_line(pts.iter().map(|&(x, y)| at(x, y)).collect(), s));
+    match icon {
+        SideIcon::Folder => {
+            closed(&[(-7.0, -5.0), (-2.5, -5.0), (-0.8, -3.3), (7.0, -3.3), (7.0, 5.5), (-7.0, 5.5)]);
+            line(&[(-7.0, -1.0), (7.0, -1.0)]);
+        }
+        SideIcon::Home => {
+            line(&[(-7.5, 0.0), (0.0, -6.5), (7.5, 0.0)]);
+            line(&[(-5.0, -2.0), (-5.0, 6.0), (5.0, 6.0), (5.0, -2.0)]);
+            line(&[(-1.6, 6.0), (-1.6, 2.0), (1.6, 2.0), (1.6, 6.0)]);
+        }
+        SideIcon::Recent => {
+            p.circle_stroke(c, 6.8, s);
+            line(&[(0.0, -3.8), (0.0, 0.0), (2.8, 1.8)]);
+        }
+        SideIcon::ThisPc => {
+            closed(&[(-7.5, -5.5), (7.5, -5.5), (7.5, 3.0), (-7.5, 3.0)]);
+            line(&[(0.0, 3.0), (0.0, 6.0)]);
+            line(&[(-3.5, 6.5), (3.5, 6.5)]);
+        }
+        SideIcon::Drive => {
+            closed(&[(-7.5, -3.0), (7.5, -3.0), (7.5, 4.0), (-7.5, 4.0)]);
+            line(&[(-7.5, 0.0), (7.5, 0.0)]);
+            p.circle_filled(at(4.8, 2.0), 0.9, color);
+        }
+        SideIcon::Settings => {
+            p.circle_stroke(c, 2.4, s);
+            p.circle_stroke(c, 5.2, s);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let (sn, cs) = a.sin_cos();
+                p.line_segment([at(cs * 5.2, sn * 5.2), at(cs * 7.4, sn * 7.4)], Stroke::new(2.0, color));
+            }
+        }
+    }
+}
+
+/// The button that shows or hides the sidebar: a window with a side panel.
+pub fn sidebar_toggle(ui: &mut Ui, size: egui::Vec2, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Sidebar"));
+    let v = ui.visuals();
+    if resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect, 6.0, v.widgets.active.weak_bg_fill);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, v.widgets.hovered.weak_bg_fill);
+    }
+    let c = rect.center();
+    let color = v.strong_text_color().gamma_multiply(0.85);
+    let s = Stroke::new(1.4, color);
+    let r = Rect::from_center_size(c, vec2(15.0, 12.0));
+    ui.painter().rect_stroke(r, 2.0, s, StrokeKind::Middle);
+    let x = r.left() + 5.0;
+    ui.painter().line_segment([pos2(x, r.top()), pos2(x, r.bottom())], s);
+    if on {
+        ui.painter().rect_filled(Rect::from_min_max(r.min, pos2(x, r.bottom())).shrink(1.5), 0.5, color.gamma_multiply(0.5));
+    }
+    resp
 }

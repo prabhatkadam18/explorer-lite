@@ -25,13 +25,135 @@ pub struct Quick {
 
 /// One of the app's own entries.
 pub enum Ours {
-    Command { id: u32, label: String, enabled: bool },
+    Command { id: u32, glyph: Glyph, label: String, enabled: bool },
     Separator,
 }
 
 impl Ours {
-    pub fn cmd(id: u32, label: &str, enabled: bool) -> Ours {
-        Ours::Command { id, label: label.to_string(), enabled }
+    pub fn cmd(id: u32, glyph: Glyph, label: &str, enabled: bool) -> Ours {
+        Ours::Command { id, glyph, label: label.to_string(), enabled }
+    }
+}
+
+/// Line icons for menu entries that have no picture of their own, in the
+/// same style as the quick buttons.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Glyph {
+    None,
+    Open,
+    OpenWith,
+    SendTo,
+    Archive,
+    New,
+    NewTab,
+    Pin,
+    Unpin,
+    CopyPath,
+    Remove,
+    Refresh,
+    Folder,
+    More,
+}
+
+/// The icon for one of Windows' entries without a picture, by what it does.
+fn glyph_for(n: &Node) -> Glyph {
+    match n {
+        Node::Command { verb: Some(v), .. } if v == "open" => Glyph::Open,
+        Node::Submenu { label, children, .. } => {
+            let has = |f: &dyn Fn(&str) -> bool| children.iter().any(|c| matches!(c, Node::Command { verb: Some(v), .. } if f(v)));
+            if has(&|v| v == "openas") {
+                Glyph::OpenWith
+            } else if has(&|v| v == "newfolder") {
+                Glyph::New
+            } else if has(&|v| v.starts_with("sevenzip")) || label.to_lowercase().contains("zip") {
+                Glyph::Archive
+            } else if label.eq_ignore_ascii_case("send to") {
+                Glyph::SendTo
+            } else {
+                Glyph::None
+            }
+        }
+        _ => Glyph::None,
+    }
+}
+
+fn draw_glyph(p: &egui::Painter, c: Pos2, g: Glyph, color: egui::Color32) {
+    use egui::{vec2, Shape, Stroke};
+    let s = Stroke::new(1.3, color);
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let line = |pts: &[(f32, f32)]| p.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), s));
+    let closed = |pts: &[(f32, f32)]| p.add(Shape::closed_line(pts.iter().map(|&(x, y)| at(x, y)).collect(), s));
+    match g {
+        Glyph::None => {}
+        Glyph::Open => {
+            line(&[(1.0, -6.0), (6.0, -6.0), (6.0, -1.0)]);
+            line(&[(6.0, -6.0), (-0.5, 0.5)]);
+            line(&[(3.0, 2.5), (3.0, 6.0), (-6.0, 6.0), (-6.0, -3.0), (-2.5, -3.0)]);
+        }
+        Glyph::OpenWith => {
+            for (x, y) in [(-6.0, -6.0), (1.0, -6.0), (-6.0, 1.0), (1.0, 1.0)] {
+                closed(&[(x, y), (x + 5.0, y), (x + 5.0, y + 5.0), (x, y + 5.0)]);
+            }
+        }
+        Glyph::SendTo => {
+            closed(&[(-6.5, -5.5), (6.5, 0.0), (-6.5, 5.5), (-4.0, 0.0)]);
+            line(&[(-4.0, 0.0), (2.0, 0.0)]);
+        }
+        Glyph::Archive => {
+            closed(&[(-6.0, -3.0), (6.0, -3.0), (6.0, 6.0), (-6.0, 6.0)]);
+            closed(&[(-7.0, -6.0), (7.0, -6.0), (7.0, -3.0), (-7.0, -3.0)]);
+            line(&[(-2.0, 0.0), (2.0, 0.0)]);
+        }
+        Glyph::New => {
+            line(&[(0.0, -6.0), (0.0, 6.0)]);
+            line(&[(-6.0, 0.0), (6.0, 0.0)]);
+        }
+        Glyph::NewTab => {
+            closed(&[(-7.0, -2.0), (7.0, -2.0), (7.0, 6.0), (-7.0, 6.0)]);
+            line(&[(-7.0, -2.0), (-7.0, -5.5), (-1.0, -5.5), (-1.0, -2.0)]);
+            line(&[(1.0, 2.0), (5.0, 2.0)]);
+            line(&[(3.0, 0.0), (3.0, 4.0)]);
+        }
+        Glyph::Pin | Glyph::Unpin => {
+            closed(&[(-3.0, -6.5), (3.0, -6.5), (2.0, -1.5), (4.5, 1.5), (-4.5, 1.5), (-2.0, -1.5)]);
+            line(&[(0.0, 1.5), (0.0, 7.0)]);
+            if g == Glyph::Unpin {
+                line(&[(-6.5, -6.5), (6.5, 6.5)]);
+            }
+        }
+        Glyph::CopyPath => {
+            // Two chain links.
+            p.add(Shape::closed_line(
+                [(-7.0, -1.0), (-2.0, -6.0), (1.0, -3.0), (-4.0, 2.0)].iter().map(|&(x, y)| at(x, y)).collect(),
+                s,
+            ));
+            p.add(Shape::closed_line(
+                [(-1.0, 3.0), (4.0, -2.0), (7.0, 1.0), (2.0, 6.0)].iter().map(|&(x, y)| at(x, y)).collect(),
+                s,
+            ));
+        }
+        Glyph::Remove => {
+            line(&[(-5.0, -5.0), (5.0, 5.0)]);
+            line(&[(5.0, -5.0), (-5.0, 5.0)]);
+        }
+        Glyph::Refresh => {
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = (-60.0f32 + 300.0 * i as f32 / 16.0).to_radians();
+                    at(6.0 * a.cos(), 6.0 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, s));
+            line(&[(3.0, -5.2), (3.0, -1.5), (6.8, -1.5)]);
+        }
+        Glyph::Folder => {
+            closed(&[(-7.0, -5.0), (-2.5, -5.0), (-0.8, -3.3), (7.0, -3.3), (7.0, 5.5), (-7.0, 5.5)]);
+        }
+        Glyph::More => {
+            for x in [-5.0, 0.0, 5.0] {
+                p.circle_filled(at(x, 0.0), 1.3, color);
+            }
+        }
     }
 }
 
@@ -121,6 +243,41 @@ pub struct ItemMenu {
     from_cache: bool,
     blank: Option<TextureHandle>,
     open: bool,
+    /// "Show more options" was picked: all of Windows' commands are shown.
+    expanded: bool,
+}
+
+/// Windows' commands shown before "Show more options": the ones people use
+/// most. Matched by command name, which does not depend on the language.
+const MAIN_VERBS: &[&str] = &[
+    "open",
+    "openas",
+    "runas",
+    "runasuser",
+    "windows.modernshare",
+    // Open in Terminal (Windows Terminal).
+    "{9f156763-7844-4dc4-b2b1-901f640f5155}",
+];
+
+/// Whether a Windows entry belongs in the short menu: a main command, or a
+/// submenu people reach for (Open with, Send to, New, 7-Zip).
+fn is_main(n: &Node) -> bool {
+    fn any_verb(list: &[Node], f: &dyn Fn(&str) -> bool) -> bool {
+        list.iter().any(|n| match n {
+            Node::Command { verb: Some(v), .. } => f(v),
+            Node::Submenu { children, .. } => any_verb(children, f),
+            _ => false,
+        })
+    }
+    match n {
+        Node::Separator => false,
+        Node::Command { verb, .. } => verb.as_deref().is_some_and(|v| MAIN_VERBS.contains(&v)),
+        Node::Submenu { label, children, .. } => {
+            any_verb(children, &|v| v == "openas" || v == "newfolder" || v.starts_with("sevenzip"))
+                // "Send to" names its entries by place, not by command.
+                || label.eq_ignore_ascii_case("send to")
+        }
+    }
 }
 
 const ICON: f32 = 16.0;
@@ -132,7 +289,14 @@ impl ItemMenu {
         let hide = hide.to_vec();
         let from_cache = cached.is_some();
         let windows = cached.map_or(Windows::Loading, |c| Windows::Ready(c.0));
-        ItemMenu { token, key, pos, quick, ours, hide, windows, from_cache, blank: None, open: true }
+        ItemMenu { token, key, pos, quick, ours, hide, windows, from_cache, blank: None, open: true, expanded: false }
+    }
+
+
+    /// Start with all of Windows' commands shown (Shift was held, as in Explorer).
+    pub fn show_all(mut self, all: bool) -> ItemMenu {
+        self.expanded = all;
+        self
     }
 
     /// Windows' entries arrived.
@@ -170,6 +334,8 @@ impl ItemMenu {
             .kind(PopupKind::Menu)
             .layout(Layout::top_down_justified(Align::Min))
             .style(menu_style)
+            // Clicks inside keep it open ("Show more options"); a command closes it below.
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .open_bool(&mut open)
             .show(|ui| {
                 ui.set_min_width(240.0);
@@ -189,8 +355,10 @@ impl ItemMenu {
                         Ours::Separator => {
                             ui.separator();
                         }
-                        Ours::Command { id, label, enabled } => {
-                            if ui.add_enabled(*enabled, item_button(&blank, None, label)).clicked() {
+                        Ours::Command { id, glyph, label, enabled } => {
+                            let r = ui.add_enabled(*enabled, item_button(&blank, None, label));
+                            glyph_on(ui, &r, *glyph);
+                            if r.clicked() {
                                 pick = Some(Pick::Ours(*id));
                             }
                         }
@@ -214,10 +382,27 @@ impl ItemMenu {
                         ui.weak(format!("Windows commands unavailable: {e}"));
                     }
                     Windows::Ready(list) => {
-                        if !self.ours.is_empty() && !list.is_empty() {
+                        let (main, more): (Vec<&Node>, Vec<&Node>) = list.iter().partition(|n| is_main(n));
+                        let main: Vec<&Node> = main.into_iter().filter(|n| !matches!(n, Node::Separator)).collect();
+                        if !self.ours.is_empty() && !main.is_empty() {
                             ui.separator();
                         }
-                        draw_nodes(ui, list, &blank, &mut Vec::new(), from_cache, &mut pick);
+                        draw_refs(ui, &main, &blank, from_cache, &mut pick);
+                        let more = tidy_refs(more);
+                        if !more.is_empty() {
+                            ui.separator();
+                            if self.expanded {
+                                draw_refs(ui, &more, &blank, from_cache, &mut pick);
+                            } else {
+                                let r = ui
+                                    .add(item_button(&blank, None, "Show more options").right_text(egui::RichText::new("Shift").weak().small()))
+                                    .on_hover_text("All of Windows' commands for this item");
+                                glyph_on(ui, &r, Glyph::More);
+                                if r.clicked() {
+                                    self.expanded = true;
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -261,19 +446,61 @@ pub fn find(entries: &[Entry], verb: Option<&str>, path: &[String]) -> Option<u3
     }
 }
 
+/// Draw a line icon in a menu entry's picture slot.
+fn glyph_on(ui: &Ui, r: &egui::Response, g: Glyph) {
+    if g == Glyph::None {
+        return;
+    }
+    let pad = ui.spacing().button_padding.x;
+    let c = egui::pos2(r.rect.left() + pad + ICON / 2.0, r.rect.center().y);
+    let color = if r.enabled() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+    draw_glyph(ui.painter(), c, g, color);
+}
+
 fn item_button<'a>(blank: &TextureHandle, icon: Option<&TextureHandle>, label: &str) -> Button<'a> {
     let tex = icon.unwrap_or(blank);
     Button::image_and_text(Image::new(tex).fit_to_exact_size(vec2(ICON, ICON)), label.to_string())
 }
 
+/// Separators only between entries, never two in a row or at the ends.
+fn tidy_refs(list: Vec<&Node>) -> Vec<&Node> {
+    let mut out: Vec<&Node> = Vec::new();
+    for n in list {
+        if matches!(n, Node::Separator) && matches!(out.last(), None | Some(Node::Separator)) {
+            continue;
+        }
+        out.push(n);
+    }
+    if matches!(out.last(), Some(Node::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+fn draw_refs(ui: &mut Ui, list: &[&Node], blank: &TextureHandle, from_cache: bool, pick: &mut Option<Pick>) {
+    for n in list {
+        draw_node(ui, n, blank, &mut Vec::new(), from_cache, pick);
+    }
+}
+
 fn draw_nodes(ui: &mut Ui, list: &[Node], blank: &TextureHandle, path: &mut Vec<String>, from_cache: bool, pick: &mut Option<Pick>) {
     for n in list {
+        draw_node(ui, n, blank, path, from_cache, pick);
+    }
+}
+
+fn draw_node(ui: &mut Ui, n: &Node, blank: &TextureHandle, path: &mut Vec<String>, from_cache: bool, pick: &mut Option<Pick>) {
+    {
         match n {
             Node::Separator => {
                 ui.separator();
             }
             Node::Command { id, label, verb, enabled, icon } => {
-                if ui.add_enabled(*enabled, item_button(blank, icon.as_ref(), label)).clicked() {
+                let r = ui.add_enabled(*enabled, item_button(blank, icon.as_ref(), label));
+                if icon.is_none() {
+                    glyph_on(ui, &r, glyph_for(n));
+                }
+                if r.clicked() {
                     let mut full = path.clone();
                     full.push(label.clone());
                     *pick = Some(Pick::Windows(WinPick { id: *id, verb: verb.clone(), path: full, from_cache }));
@@ -282,12 +509,15 @@ fn draw_nodes(ui: &mut Ui, list: &[Node], blank: &TextureHandle, path: &mut Vec<
             Node::Submenu { label, enabled, icon, children } => {
                 ui.add_enabled_ui(*enabled, |ui| {
                     let button = item_button(blank, icon.as_ref(), label).right_text(SubMenuButton::arrow_atom(None));
-                    SubMenuButton::from_button(button).ui(ui, |ui| {
+                    let (r, _) = SubMenuButton::from_button(button).ui(ui, |ui| {
                         ui.set_min_width(200.0);
                         path.push(label.clone());
                         draw_nodes(ui, children, blank, path, from_cache, pick);
                         path.pop();
                     });
+                    if icon.is_none() {
+                        glyph_on(ui, &r, glyph_for(n));
+                    }
                 });
             }
         }

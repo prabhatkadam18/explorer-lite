@@ -349,16 +349,44 @@ impl<'a> Ctx<'a> {
                 self.merge(src, &target);
                 Ok(())
             }
+            Resolution::Replace if is_dir != target_is_dir => {
+                if let Some((f, b)) = counted {
+                    self.uncount(f, b);
+                }
+                Err(mismatch(&target, target_is_dir))
+            }
             Resolution::Replace => {
-                discard(&target).map_err(|e| format!("{}: could not replace it: {e}", target.display()))?;
-                if self.mv && counted.is_none() && rename_new(src, &target).is_ok() {
-                    self.done.push((src.to_path_buf(), target));
-                    self.files_done += 1;
+                if self.mv && counted.is_none() {
+                    // Same drive: the swap is a rename, with nothing to interrupt.
+                    discard(&target).map_err(|e| format!("{}: could not replace it: {e}", target.display()))?;
+                    if rename_new(src, &target).is_ok() {
+                        self.done.push((src.to_path_buf(), target));
+                        self.files_done += 1;
+                        return Ok(());
+                    }
+                }
+                // Write the new file under a spare name first, and swap only once
+                // it is complete: a failed or cancelled copy leaves the old file alone.
+                let spare = reserve(&req.dest_dir, &req.name, false, is_dir).map_err(err)?;
+                let counted = counted.or_else(|| Some(self.count(src)));
+                let made = self.done.len();
+                self.copy_new(src, &spare, counted)?;
+                if self.cancelled() || self.done.len() == made {
                     return Ok(());
                 }
-                make_placeholder(&target, is_dir).map_err(err)?;
-                let counted = counted.or_else(|| Some(self.count(src)));
-                self.copy_new(src, &target, counted)
+                match swap_in(&spare, &target) {
+                    Ok(()) => {
+                        if let Some(last) = self.done.last_mut() {
+                            last.1 = target;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(format!(
+                        "{}: could not replace it: {e}. The new copy was kept as {}",
+                        target.display(),
+                        spare.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                }
             }
         }
     }
@@ -463,15 +491,40 @@ impl<'a> Ctx<'a> {
                     self.uncount(f, b);
                 }
                 Resolution::Replace if is_dir && dest_is_dir => self.merge(&child, &child_dest),
+                Resolution::Replace if is_dir != dest_is_dir => {
+                    let (f, b) = quick_count(&child);
+                    self.uncount(f, b);
+                    self.errors.push(mismatch(&child_dest, dest_is_dir));
+                }
                 Resolution::Replace => {
-                    if let Err(e) = discard(&child_dest) {
-                        self.errors.push(format!("{}: could not replace it: {e}", child_dest.display()));
-                        continue;
-                    }
-                    let _ = make_placeholder(&child_dest, is_dir);
-                    match self.copy_tree(&child, &child_dest, true) {
-                        Ok(()) => self.done.push((child.clone(), child_dest)),
-                        Err(e) => self.errors.push(format!("{}: {e}", child.display())),
+                    // As above: the new file is complete before the old one goes.
+                    let n = name.to_string_lossy();
+                    let spare = match reserve(dest, &n, false, is_dir) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.errors.push(format!("{}: {e}", child_dest.display()));
+                            continue;
+                        }
+                    };
+                    match self.copy_tree(&child, &spare, true) {
+                        Ok(()) if !self.cancelled() => match swap_in(&spare, &child_dest) {
+                            Ok(()) => self.done.push((child.clone(), child_dest)),
+                            Err(e) => {
+                                self.errors.push(format!(
+                                    "{}: could not replace it: {e}. The new copy was kept as {}",
+                                    child_dest.display(),
+                                    spare.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                                self.done.push((child.clone(), spare));
+                            }
+                        },
+                        Ok(()) => {
+                            let _ = remove_created(&spare);
+                        }
+                        Err(e) => {
+                            let _ = remove_created(&spare);
+                            self.errors.push(format!("{}: {e}", child.display()));
+                        }
                     }
                 }
                 Resolution::KeepBoth => {
@@ -583,13 +636,34 @@ fn make_placeholder(p: &Path, is_dir: bool) -> io::Result<()> {
     }
 }
 
+/// A path for the Windows calls below, NUL-terminated. Paths near the old
+/// 260-character limit get the `\\?\` form, which has no such limit.
+#[cfg(windows)]
+fn wide(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let raw: Vec<u16> = p.as_os_str().encode_wide().collect();
+    let text = p.as_os_str().to_string_lossy();
+    let plain = !text.contains('/') && !text.split('\\').any(|part| part == "." || part == "..");
+    let prefix: Option<(&str, usize)> = if raw.len() < 240 || !plain || text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        None
+    } else if text.starts_with(r"\\") {
+        Some((r"\\?\UNC\", 2)) // \\server\share -> \\?\UNC\server\share
+    } else if text.as_bytes().get(1) == Some(&b':') && text.as_bytes().get(2) == Some(&b'\\') {
+        Some((r"\\?\", 0))
+    } else {
+        None
+    };
+    match prefix {
+        Some((pre, skip)) => pre.encode_utf16().chain(raw[skip..].iter().copied()).chain(Some(0)).collect(),
+        None => raw.into_iter().chain(Some(0)).collect(),
+    }
+}
+
 /// Rename that fails if `dst` exists. (`fs::rename` replaces an existing
 /// file on Windows, which could overwrite a name another job just claimed.)
 #[cfg(windows)]
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let (s, d) = (wide(src), wide(dst));
     // SAFETY: NUL-terminated paths. Flags 0: same volume only, never replace.
     if unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) } != 0 {
@@ -605,6 +679,21 @@ fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "name taken"));
     }
     fs::rename(src, dst)
+}
+
+/// The finished new copy at `spare` takes the place of `target`: the old item
+/// goes to the Recycle Bin (or is deleted where there is none) only now.
+fn swap_in(spare: &Path, target: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        discard(target)?;
+    }
+    rename_new(spare, target)
+}
+
+/// A file cannot replace a folder of the same name, nor a folder a file.
+fn mismatch(target: &Path, target_is_dir: bool) -> String {
+    let (there, new) = if target_is_dir { ("folder", "file") } else { ("file", "folder") };
+    format!("{}: a {there} with this name is already there; a {new} cannot replace it", target.display())
 }
 
 /// Remove something this job itself created.
@@ -665,7 +754,6 @@ fn is_in_use(e: &io::Error) -> bool {
 #[cfg(windows)]
 fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path) -> io::Result<()> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         CopyFileExW, COPYPROGRESSROUTINE_PROGRESS, LPPROGRESS_ROUTINE_CALLBACK_REASON, PROGRESS_CANCEL, PROGRESS_CONTINUE,
@@ -697,7 +785,6 @@ fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
 
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let (s, d) = (wide(src), wide(dst));
     ctx.file_progress = 0;
     // SAFETY: NUL-terminated paths; the callback data outlives the call.
@@ -802,6 +889,70 @@ mod tests {
         assert!(o.errors.is_empty());
         assert_eq!(fs::read_to_string(b.join("f.txt")).unwrap(), "new");
         assert_eq!(o.done, vec![(a.join("f.txt"), b.join("f.txt"))]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_the_old_file() {
+        let root = tmp();
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("f.txt"), "new").unwrap();
+        fs::write(b.join("f.txt"), "old").unwrap();
+        // The source cannot be read while another program holds it exclusively.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new().read(true).share_mode(0).open(a.join("f.txt")).unwrap();
+            let o = run(start_transfer(vec![a.join("f.txt")], b.clone(), false), Resolution::Replace);
+            drop(held);
+            assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+            assert!(o.done.is_empty());
+        }
+        assert_eq!(fs::read_to_string(b.join("f.txt")).unwrap(), "old", "the old file is still there");
+        let names: Vec<_> = fs::read_dir(&b).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "no half copy left: {names:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_does_not_replace_a_folder_of_the_same_name() {
+        let root = tmp();
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(b.join("thing")).unwrap();
+        fs::write(a.join("thing"), "file").unwrap();
+        fs::write(b.join("thing").join("keep.txt"), "keep").unwrap();
+        let o = run(start_transfer(vec![a.join("thing")], b.clone(), false), Resolution::Replace);
+        assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+        assert!(o.done.is_empty());
+        assert_eq!(fs::read_to_string(b.join("thing").join("keep.txt")).unwrap(), "keep");
+        assert!(a.join("thing").is_file(), "the source is untouched");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_and_move_work_on_paths_past_260_characters() {
+        let root = tmp();
+        let mut deep = root.join("in");
+        while deep.as_os_str().len() < 300 {
+            deep = deep.join("a-folder-name-of-some-length");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f.txt"), "long").unwrap();
+        let out = deep.join("out");
+        fs::create_dir_all(&out).unwrap();
+
+        let o = run(start_transfer(vec![deep.join("f.txt")], out.clone(), false), Resolution::Skip);
+        assert!(o.errors.is_empty(), "{:?}", o.errors);
+        assert_eq!(fs::read_to_string(out.join("f.txt")).unwrap(), "long");
+
+        fs::write(deep.join("g.txt"), "moved").unwrap();
+        let o = run(start_transfer(vec![deep.join("g.txt")], out.clone(), true), Resolution::Skip);
+        assert!(o.errors.is_empty(), "{:?}", o.errors);
+        assert_eq!(fs::read_to_string(out.join("g.txt")).unwrap(), "moved");
+        assert!(!deep.join("g.txt").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
